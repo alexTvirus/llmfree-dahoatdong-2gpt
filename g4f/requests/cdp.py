@@ -411,7 +411,8 @@ def get_profile_browser(
                 "--disable-web-security",
             ])
         if headless:
-            cmd.append("--headless=new")
+            # cmd.append("--headless=new")
+            cmd.append("--a=new")
         if proxy:
             cmd.append(f"--proxy-server={proxy}")
         if browser_args:
@@ -955,7 +956,8 @@ def get_shared_browser(
                 "--disable-web-security",
             ])
         if headless:
-            cmd.append("--headless=new")
+            # cmd.append("--headless=new")
+            cmd.append("--a=new")
         if proxy:
             cmd.append(f"--proxy-server={proxy}")
         if browser_args:
@@ -1480,7 +1482,7 @@ class CDPSession:
             # close it between lookup and creating the tab.
             acquire_shared_browser_ref()
             self._shared_browser_ref_acquired = True
-            
+
         if self.port is None:
             self.port = get_shared_browser(
                 self.host, self.port, self.headless, self.proxy, self.browser_args, self.disable_web_security,

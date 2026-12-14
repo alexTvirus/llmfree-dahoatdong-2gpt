@@ -57,7 +57,8 @@ if [ "$NO_SANDBOX" -eq 1 ] || [ "$(id -u)" -eq 0 ] || in_container; then
 fi
 
 if [ "$HEADLESS" -eq 1 ]; then
-    BROWSER_FLAGS+=(--headless=new)
+    # BROWSER_FLAGS+=(--headless=new)
+    BROWSER_FLAGS+=(--a=new)
 fi
 
 # Resolve a Windows path to the correct format for the current shell environment.

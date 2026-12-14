@@ -51,7 +51,7 @@
     "name": "Airforce",
     "label": "Api.Airforce",
     "parent": null,
-    "image": 170,
+    "image": 0,
     "audio": 0,
     "video": 0,
     "vision": false,
@@ -188,7 +188,7 @@
     "active_by_default": false,
     "auth": false,
     "login_url": "https://discord.gg/qXA4Wf4Fsm",
-    "live": 1,
+    "live": 0,
     "login": false
   },
   {
@@ -259,7 +259,7 @@
     "name": "DeepInfra",
     "label": "DeepInfra",
     "parent": null,
-    "image": 2,
+    "image": 0,
     "audio": 0,
     "video": 0,
     "vision": false,
@@ -476,7 +476,7 @@
     "active_by_default": true,
     "auth": false,
     "login_url": "https://console.groq.com/keys",
-    "live": 1,
+    "live": 0,
     "login": false
   },
   {
@@ -524,16 +524,16 @@
     "active_by_default": true,
     "auth": false,
     "login_url": "https://huggingface.co/settings/tokens",
-    "live": 1,
+    "live": 0,
     "login": false
   },
   {
     "name": "HuggingFaceMedia",
     "label": "HuggingFace Media",
     "parent": "HuggingFace",
-    "image": 90,
+    "image": 0,
     "audio": 0,
-    "video": 21,
+    "video": 0,
     "vision": false,
     "nodriver": false,
     "hf_space": false,
@@ -547,7 +547,7 @@
     "name": "HuggingSpace",
     "label": "HuggingSpace",
     "parent": null,
-    "image": 4,
+    "image": 0,
     "audio": 0,
     "video": 0,
     "vision": false,
@@ -563,16 +563,16 @@
     "name": "Arena",
     "label": "Arena",
     "parent": null,
-    "image": 23,
+    "image": 0,
     "audio": 0,
-    "video": 47,
+    "video": 0,
     "vision": false,
     "nodriver": false,
     "hf_space": false,
     "active_by_default": true,
     "auth": false,
     "login_url": null,
-    "live": 1,
+    "live": 0,
     "login": false
   },
   {
@@ -620,7 +620,7 @@
     "active_by_default": true,
     "auth": false,
     "login_url": "https://google.com",
-    "live": 1,
+    "live": 0,
     "login": false
   },
   {
@@ -636,7 +636,7 @@
     "active_by_default": true,
     "auth": false,
     "login_url": null,
-    "live": 1,
+    "live": 0,
     "login": false
   },
   {
@@ -752,8 +752,8 @@
     "login": false
   },
   {
-    "name": "ChatGPT2",
-    "label": "ChatGPT 2",
+    "name": "ChatGPT",
+    "label": "ChatGPT",
     "parent": null,
     "image": 0,
     "audio": 0,
@@ -768,8 +768,8 @@
     "login": false
   },
   {
-    "name": "ChatGPT",
-    "label": "ChatGPT",
+    "name": "ChatGPT2",
+    "label": "ChatGPT 2",
     "parent": null,
     "image": 0,
     "audio": 0,
@@ -835,9 +835,9 @@
     "name": "Pollinations",
     "label": "Pollinations \ud83c\udf38",
     "parent": null,
-    "image": 94,
-    "audio": 2,
-    "video": 37,
+    "image": 0,
+    "audio": 0,
+    "video": 0,
     "vision": false,
     "nodriver": false,
     "hf_space": false,
@@ -867,9 +867,9 @@
     "name": "PollinationsImage",
     "label": "PollinationsImage",
     "parent": "Pollinations",
-    "image": 2,
+    "image": 0,
     "audio": 0,
-    "video": 37,
+    "video": 0,
     "vision": false,
     "nodriver": false,
     "hf_space": false,
@@ -956,7 +956,7 @@
     "active_by_default": false,
     "auth": false,
     "login_url": null,
-    "live": 1,
+    "live": 0,
     "login": false
   },
   {
