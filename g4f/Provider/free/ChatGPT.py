@@ -9,6 +9,7 @@ from ..base_provider import AsyncGeneratorProvider, ProviderModelMixin
 from ..helper import get_last_user_message
 from ...providers.response import JsonConversation, FinishReason
 from ... import debug
+from pathlib import Path
 
 class Conversation(JsonConversation):
     """Holds the ids of the browser chat session.
@@ -45,6 +46,9 @@ class ChatGPT(AsyncGeneratorProvider, ProviderModelMixin):
     supports_stream = True
     supports_system_message = False
     supports_message_history = False
+    profile_path = Path.home() / ".config" / "g4f-cdp"
+    profile_path.mkdir(parents=True, exist_ok=True)
+    browser_profile_dir = str(profile_path)
 
     default_model = "auto"
     # The guest surface routes to ChatGPT's default model; it is advertised
@@ -86,12 +90,12 @@ class ChatGPT(AsyncGeneratorProvider, ProviderModelMixin):
         if conversation is None:
             conversation = Conversation(model)
 
-        async with CDPSession(proxy=proxy, headless=False) as session:
+        async with CDPSession(proxy=proxy, headless=False, user_data_dir=cls.browser_profile_dir) as session:
             if getattr(conversation, "conversation_id", None):
                 # Reopen the existing chat so the reply keeps its context.
                 await session.navigate(f"{cls.url}/c/{conversation.conversation_id}")
             else:
-                await session.navigate(cls.url)
+                await session.navigate(f"{cls.url}/?temporary-chat=true")
             # Wait for the composer to appear, then replace its content
             # with the prompt and submit the form.
             for _ in range(20):
@@ -215,26 +219,41 @@ class ChatGPT(AsyncGeneratorProvider, ProviderModelMixin):
                     window.__g4fDone = false;
                     let lastText = "";
                     let stableSince = 0;
+                    let sawStopButton = false;
+
                     window.__g4fPoller = setInterval(() => {
-                        const messages = document.querySelectorAll('div:has([data-conversation-role="assistant"]), [data-message-role="assistant"]');
-                        const last = messages[messages.length - 1];
-                        let text = "";
-                        if (last) text = toMarkdown(last);
-                        if (text && text === lastText) {
-                            if (!stableSince) stableSince = Date.now();
-                            if (Date.now() - stableSince > 1500) {
-                                window.__g4fReply = text;
-                                window.__g4fDone = true;
-                                clearInterval(window.__g4fPoller);
-                            }
-                        } else {
-                            stableSince = 0;
-                            if (text) {
-                                window.__g4fReply = text;
-                                lastText = text;
-                            }
+                    const messages = document.querySelectorAll(
+                        'div:has([data-conversation-role="assistant"]), [data-message-role="assistant"]'
+                    );
+                    const last = messages[messages.length - 1];
+                    const text = last ? toMarkdown(last) : "";
+
+                    const generating = !!document.querySelector(
+                        'button[data-testid="stop-button"], button[aria-label*="Stop generating" i]'
+                    );
+
+                    if (generating) {
+                        sawStopButton = true;
+                        stableSince = 0;
+                    }
+
+                    if (text && text === lastText) {
+                        if (!stableSince) stableSince = Date.now();
+
+                        const quietPeriod = sawStopButton ? 6000 : 15000;
+                        if (!generating && Date.now() - stableSince > quietPeriod) {
+                            window.__g4fReply = text;
+                            window.__g4fDone = true;
+                            clearInterval(window.__g4fPoller);
                         }
-                    }, 300);
+                    } else {
+                        stableSince = 0;
+                        if (text) {
+                            window.__g4fReply = text;
+                            lastText = text;
+                        }
+                    }
+                }, 300);
                 })()
             """)
 

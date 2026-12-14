@@ -76,6 +76,7 @@ class ProviderLoader:
         "OpenAIFM",
         "OpenRouterFree",
         "ChatGPT",
+        "ChatGPT2",
         "OperaAria",
         "Perplexity",
         "Pi",

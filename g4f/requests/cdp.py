@@ -337,7 +337,129 @@ _shared_browser_lock = threading.Lock()
 _shared_browser_refcount = 0  # Track active CDP sessions for parallel tabs
 _shared_browser_idle_timer = None  # Timer to shut down browser after idle period
 _SHARED_BROWSER_IDLE_TIMEOUT = 60  # seconds to keep browser alive with zero tabs
+_profile_browser_lock = threading.Lock()
+_profile_browsers: Dict[str, tuple[int, Optional[subprocess.Popen]]] = {}
 
+def _profile_browser_is_ready(host: str, port: int) -> bool:
+    try:
+        with urllib.request.urlopen(f"http://{host}:{port}/json", timeout=0.5) as response:
+            return response.status == 200
+    except Exception:
+        return False
+
+def get_profile_browser(
+    host: str,
+    user_data_dir: str,
+    headless: bool = False,
+    proxy: Optional[str] = None,
+    browser_args: Optional[List[str]] = None,
+    disable_web_security: bool = False,
+    preferred_port: Optional[int] = None,
+) -> int:
+    """Return a persistent CDP browser port dedicated to one profile directory."""
+    user_data_dir = os.path.abspath(os.path.expanduser(user_data_dir))
+    with _profile_browser_lock:
+        existing = _profile_browsers.get(user_data_dir)
+        if existing and _profile_browser_is_ready(host, existing[0]):
+            return existing[0]
+        if existing:
+            _profile_browsers.pop(user_data_dir, None)
+
+        saved_port = preferred_port or _read_saved_browser_port(host, user_data_dir)
+        if saved_port and _profile_browser_is_ready(host, saved_port):
+            _profile_browsers[user_data_dir] = (saved_port, None)
+            return saved_port
+
+        chrome_path = find_chrome_path()
+        if not chrome_path:
+            raise RuntimeError("Google Chrome / Chromium / Edge executable not found.")
+
+        import socket
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+            server.bind(("127.0.0.1", 0))
+            port = server.getsockname()[1]
+
+        os.makedirs(user_data_dir, exist_ok=True)
+        for lock_name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+            lock_path = os.path.join(user_data_dir, lock_name)
+            try:
+                if os.path.islink(lock_path) or os.path.exists(lock_path):
+                    os.remove(lock_path)
+            except OSError:
+                pass
+
+        cmd = [
+            chrome_path,
+            f"--remote-debugging-port={port}",
+            f"--user-data-dir={user_data_dir}",
+            "--window-size=1280,720",
+            "--no-default-browser-check",
+            "--disable-suggestions-ui",
+            "--no-first-run",
+            "--disable-infobars",
+            "--disable-popup-blocking",
+            "--hide-crash-restore-bubble",
+            "--remote-allow-origins=*",
+        ]
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            cmd.append("--no-sandbox")
+        if disable_web_security:
+            cmd.extend([
+                "--disable-features=PrivacySandboxSettings4,IsolateOrigins,site-per-process",
+                "--disable-blink-features=AutomationControlled",
+                "--disable-web-security",
+            ])
+        if headless:
+            cmd.append("--headless=new")
+        if proxy:
+            cmd.append(f"--proxy-server={proxy}")
+        if browser_args:
+            cmd.extend(browser_args)
+
+        process = subprocess.Popen(
+            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+        for _ in range(40):
+            if process.poll() is not None:
+                break
+            if _profile_browser_is_ready(host, port):
+                _profile_browsers[user_data_dir] = (port, process)
+                _save_browser_port(user_data_dir, port)
+                debug.log(f"CDP: Profile browser ready on port {port}: {user_data_dir}")
+                return port
+            time.sleep(0.5)
+
+        try:
+            process.terminate()
+            process.wait(timeout=5)
+        except Exception:
+            try:
+                process.kill()
+            except Exception:
+                pass
+        raise RuntimeError(
+            f"Failed to start profile browser for {user_data_dir} on port {port}"
+        )
+
+
+def _cleanup_profile_browsers():
+    with _profile_browser_lock:
+        for _, process in _profile_browsers.values():
+            if process is None or process.poll() is not None:
+                continue
+            try:
+                process.terminate()
+                process.wait(timeout=5)
+            except Exception:
+                try:
+                    process.kill()
+                except Exception:
+                    pass
+        _profile_browsers.clear()
+
+
+atexit.register(_cleanup_profile_browsers)
 
 def _is_firefox_devtools(host: str, port: int) -> bool:
     """Recognize Ladybird's Firefox actor-protocol greeting (not CDP).
@@ -1243,7 +1365,7 @@ class CDPSession:
         browser_args: Optional[List[str]] = None,
         disable_web_security: Optional[bool] = None,
     ):
-        if port is None:
+        if port is None and user_data_dir is None:
             port = BrowserConfig.port
         if host is None:
             host = BrowserConfig.host
@@ -1259,9 +1381,7 @@ class CDPSession:
         self.disable_web_security = disable_web_security
         self.proxy = proxy
         self.browser_args = browser_args
-        self.user_data_dir = (
-            user_data_dir  # Ignored if using shared pool, but kept for compatibility
-        )
+        self.user_data_dir = user_data_dir
         self.process = None
         self.ws = None
         self.session = None
@@ -1322,6 +1442,10 @@ class CDPSession:
     async def _start(self):
         """Connect a CDP target: Android WebView, extension relay or shared Chrome."""
         browser_mode = getattr(BrowserConfig, "browser_mode", None)
+        if self.user_data_dir and browser_mode in ("extension", "webview"):
+            raise RuntimeError(
+                "A dedicated browser profile requires the local CDP browser mode."
+            )
         # Extension mode: route through the g4f browser extension relay
         # (g4f/api/cdp_relay.py) instead of a local Chrome CDP port.
         if browser_mode == "extension":
@@ -1340,8 +1464,23 @@ class CDPSession:
 
         # Reserve the browser before looking it up so an idle timer cannot
         # close it between lookup and creating the tab.
-        acquire_shared_browser_ref()
-        self._shared_browser_ref_acquired = True
+        if self.user_data_dir:
+            self.port = await asyncio.to_thread(
+                get_profile_browser,
+                self.host,
+                self.user_data_dir,
+                self.headless,
+                self.proxy,
+                self.browser_args,
+                self.disable_web_security,
+                self.port,
+            )
+        else:
+            # Reserve the browser before looking it up so an idle timer cannot
+            # close it between lookup and creating the tab.
+            acquire_shared_browser_ref()
+            self._shared_browser_ref_acquired = True
+            
         if self.port is None:
             self.port = get_shared_browser(
                 self.host, self.port, self.headless, self.proxy, self.browser_args, self.disable_web_security,
