@@ -85,6 +85,7 @@ class ProviderLoader:
         "PollinationsAudio",
         "PollinationsImage",
         "Qwen",
+        "Qwen2",
         "QwenCode",
         "SearXNG",
         "StabilityAI_SD35Large",

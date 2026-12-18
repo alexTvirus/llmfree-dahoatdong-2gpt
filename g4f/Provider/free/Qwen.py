@@ -38,6 +38,8 @@ from ...requests import (
     StreamSession,
     raise_for_status,
     get_args_from_nodriver,
+    get_nodriver,
+    CookieParam,
     has_cdp,
 )
 from ...tools.media import merge_media
@@ -53,6 +55,16 @@ from ...requests import CDPTab
 
 # Global variables to manage Qwen Image Cache
 ImagesCache: Dict[str, dict] = {}
+QWEN_VERIFICATION_TIMEOUT_S = 180
+QWEN_VERIFICATION_BROWSER_PROFILE = "qwen-verification"
+
+
+class _QwenVerificationRequired(CloudflareError):
+    def __init__(self, challenge_url: str):
+        super().__init__(
+            "Qwen browser verification is required; complete it in the opened browser."
+        )
+        self.challenge_url = challenge_url
 
 
 def get_oss_headers(
@@ -778,31 +790,43 @@ class Qwen(AsyncGeneratorProvider, ProviderModelMixin):
         """Read JSON, refreshing rejected credentials at most once."""
         kwargs.setdefault("allow_redirects", False)
         headers = dict(session.headers if headers is None else headers)
-        for attempt in range(2):
+        verification_attempted = False
+        auth_recovery_attempted = False
+        while True:
             if auth:
                 await auth.ensure_valid(session, proxy)
             token = auth.access_token if auth else None
             request_headers = auth.request_headers(headers, url) if auth else headers
-            try:
-                async with getattr(session, method)(url, headers=request_headers, proxy=proxy, **kwargs) as response:
-                    if auth:
-                        auth.update_cookies(response, url)
-                    await cls.raise_for_status(response)
-                    try:
-                        payload = await response.json()
-                    except ValueError as error:
-                        raise ResponseError("Qwen returned invalid JSON") from error
-                    if not isinstance(payload, dict):
-                        raise ResponseError("Unexpected Qwen JSON response: expected an object")
-                    cls._check_baxia_response(payload)
-                    if payload.get("success") is False or payload.get("error"):
-                        cls._raise_api_error(payload.get("error") or payload.get("data") or payload)
-                    return payload
-            except MissingAuthError:
-                if attempt == 1 or not auth or not auth.can_refresh:
-                    raise
-                await auth.ensure_valid(session, proxy, rejected_token=token, recover=True)
-        raise MissingAuthError("Qwen authentication failed after two attempts")
+            while True:
+                try:
+                    async with getattr(session, method)(url, headers=request_headers, proxy=proxy, **kwargs) as response:
+                        if auth:
+                            auth.update_cookies(response, url)
+                        await cls.raise_for_status(response)
+                        try:
+                            payload = await response.json()
+                        except ValueError as error:
+                            raise ResponseError("Qwen returned invalid JSON") from error
+                        if not isinstance(payload, dict):
+                            raise ResponseError("Unexpected Qwen JSON response: expected an object")
+                        cls._check_baxia_response(payload)
+                        if payload.get("success") is False or payload.get("error"):
+                            cls._raise_api_error(payload.get("error") or payload.get("data") or payload)
+                        return payload
+                except _QwenVerificationRequired as error:
+                    if verification_attempted:
+                        raise CloudflareError(
+                            "Qwen browser verification was not accepted; please try again."
+                        ) from error
+                    await cls._complete_baxia_verification(error, auth, proxy)
+                    verification_attempted = True
+                    request_headers = auth.request_headers(headers, url) if auth else headers
+                except MissingAuthError:
+                    if auth_recovery_attempted or not auth or not auth.can_refresh:
+                        raise
+                    await auth.ensure_valid(session, proxy, rejected_token=token, recover=True)
+                    auth_recovery_attempted = True
+                    request_headers = auth.request_headers(headers, url) if auth else headers
 
     @classmethod
     async def _get_req_headers(cls, session, proxy=None):
@@ -883,12 +907,86 @@ class Qwen(AsyncGeneratorProvider, ProviderModelMixin):
             isinstance(code, str) and any(marker in code for marker in ("FAIL_SYS_USER_VALIDATE", "RGV587_ERROR"))
             for code in codes
         ):
-            # Baxia uses HTTP 200 with a ret/data envelope. Its challenge URL
-            # contains session data and must not be included in an exception.
-            raise CloudflareError(
-                "Qwen browser verification is required (FAIL_SYS_USER_VALIDATE / RGV587_ERROR); "
-                "complete verification in the browser before submitting again."
+            data = payload.get("data")
+            challenge_url = data.get("url") if isinstance(data, dict) else None
+            parsed = urlparse(challenge_url) if isinstance(challenge_url, str) else None
+            if (
+                parsed is not None
+                and parsed.scheme == "https"
+                and parsed.hostname == "chat.qwen.ai"
+                and parsed.port in (None, 443)
+                and parsed.username is None
+                and parsed.password is None
+                and (parsed.path == "/punish" or parsed.path.startswith("/punish/"))
+            ):
+                raise _QwenVerificationRequired(challenge_url)
+            # Some Baxia responses omit the challenge URL (notably stream
+            # errors). Open the Qwen site itself so the user can complete any
+            # pending verification in the same persistent browser profile.
+            raise _QwenVerificationRequired(f"{cls.url}/")
+
+    @classmethod
+    async def _complete_baxia_verification(
+        cls, challenge: _QwenVerificationRequired, auth: Optional[QwenAuth], proxy: Optional[str]
+    ) -> None:
+        """Open Qwen's verification page for a user to complete manually."""
+        browser = None
+        stop_browser = None
+        tab = None
+        deadline = asyncio.get_running_loop().time() + QWEN_VERIFICATION_TIMEOUT_S
+
+        def remaining() -> float:
+            return deadline - asyncio.get_running_loop().time()
+
+        try:
+            browser, stop_browser = await asyncio.wait_for(
+                get_nodriver(
+                    proxy=proxy,
+                    user_data_dir=QWEN_VERIFICATION_BROWSER_PROFILE,
+                    headless=False,
+                ),
+                timeout=max(0.01, remaining()),
             )
+            if auth:
+                cookie_params = [
+                    CookieParam.from_json(cookie)
+                    for cookie in auth.get_cookies()
+                    if cookie.get("domain", "").lstrip(".")
+                    in {"qwen.ai", "chat.qwen.ai", "auth.qwen.ai"}
+                ]
+                if cookie_params:
+                    await asyncio.wait_for(
+                        browser.cookies.set_all(cookie_params),
+                        timeout=max(0.01, remaining()),
+                    )
+
+            tab = await asyncio.wait_for(
+                browser.get("about:blank"), timeout=max(0.01, remaining())
+            )
+            await asyncio.wait_for(
+                tab.get(challenge.challenge_url), timeout=max(0.01, remaining())
+            )
+            debug.info("[Qwen] Waiting for manual browser verification (up to 3 minutes).")
+            await asyncio.sleep(max(0, remaining()))
+            if auth:
+                cookies = await asyncio.wait_for(
+                    browser.cookies.get_all(), timeout=5
+                )
+                for cookie in cookies:
+                    domain = str(cookie.get("domain", "")).lstrip(".")
+                    if domain in {"qwen.ai", "chat.qwen.ai", "auth.qwen.ai"}:
+                        auth._set_cookie(cookie)
+            debug.info("[Qwen] Manual verification window finished; retrying request.")
+            return
+        except asyncio.TimeoutError as error:
+            raise CloudflareError(
+                "Qwen browser verification was not completed within 3 minutes; please try again."
+            ) from error
+        finally:
+            if tab is not None:
+                await tab.close()
+            if stop_browser is not None:
+                await stop_browser()
 
     @classmethod
     def _raise_api_error(cls, error):
@@ -906,8 +1004,20 @@ class Qwen(AsyncGeneratorProvider, ProviderModelMixin):
         ):
             raise RateLimitError(message)
         if any(marker in message for marker in ("FAIL_SYS_USER_VALIDATE", "RGV587_ERROR", "/punish")):
-            # Only validation failures enter the existing browser recovery flow.
-            raise RuntimeError(message)
+            data = error.get("data") if isinstance(error, dict) else None
+            challenge_url = data.get("url") if isinstance(data, dict) else None
+            parsed = urlparse(challenge_url) if isinstance(challenge_url, str) else None
+            if not (
+                parsed is not None
+                and parsed.scheme == "https"
+                and parsed.hostname == "chat.qwen.ai"
+                and parsed.port in (None, 443)
+                and parsed.username is None
+                and parsed.password is None
+                and (parsed.path == "/punish" or parsed.path.startswith("/punish/"))
+            ):
+                challenge_url = f"{cls.url}/"
+            raise _QwenVerificationRequired(challenge_url)
         raise ResponseError(message)
 
     @classmethod
@@ -1238,7 +1348,9 @@ class Qwen(AsyncGeneratorProvider, ProviderModelMixin):
                         msg_payload["size"] = aspect_ratio
 
                     url = f"{cls.url}/api/v2/chat/completions?chat_id={conversation.chat_id}"
-                    for attempt in range(2):
+                    verification_attempted = False
+                    auth_recovery_attempted = False
+                    for attempt in range(3):
                         await auth.ensure_valid(session, proxy)
                         snapshot = auth.access_token
                         emitted = False
@@ -1259,14 +1371,32 @@ class Qwen(AsyncGeneratorProvider, ProviderModelMixin):
                                 return
                         except MissingAuthError:
                             # A known auth rejection before any output is safe to retry once.
-                            if attempt or emitted or not auth.can_refresh:
+                            if auth_recovery_attempted or emitted or not auth.can_refresh:
                                 raise
                             await auth.ensure_valid(session, proxy, rejected_token=snapshot, recover=True)
+                            auth_recovery_attempted = True
+                        except _QwenVerificationRequired as error:
+                            if emitted or verification_attempted:
+                                raise CloudflareError(
+                                    "Qwen browser verification was not accepted; please try again."
+                                ) from error
+                            await cls._complete_baxia_verification(error, auth, proxy)
+                            verification_attempted = True
                         except RuntimeError as error:
                             if 'RateLimited' in str(error):
                                 raise RateLimitError(str(error)) from error
                             if any(marker in str(error) for marker in ('FAIL_SYS_USER_VALIDATE', 'RGV587_ERROR', '/punish')):
-                                raise CloudflareError('Qwen browser verification is required; complete it in the browser before submitting again.') from error
+                                if emitted or verification_attempted:
+                                    raise CloudflareError(
+                                        "Qwen browser verification was not accepted; please try again."
+                                    ) from error
+                                await cls._complete_baxia_verification(
+                                    _QwenVerificationRequired(f"{cls.url}/"),
+                                    auth,
+                                    proxy,
+                                )
+                                verification_attempted = True
+                                continue
                             raise
             except RateLimitError as error:
                 if (
