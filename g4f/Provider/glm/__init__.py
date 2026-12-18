@@ -32,6 +32,7 @@ import requests
 import urllib.parse
 from datetime import datetime, timezone
 
+from ... import debug
 from ...typing import AsyncResult, Messages
 from ...providers.response import Usage, Reasoning, JsonConversation
 from ...requests import StreamSession, raise_for_status
@@ -82,6 +83,10 @@ class _CaptchaRequired(Exception):
     ``error`` field containing ``FRONTEND_CAPTCHA_REQUIRED`` — not as an HTTP
     403 — so it must be detected while iterating the stream.
     """
+
+
+class _ModelUnavailable(ProviderException):
+    """Raised when Z.ai rejects a model for the current user's access level."""
 
 
 class GLM(AsyncGeneratorProvider, ProviderModelMixin, AuthFileMixin):
@@ -281,6 +286,33 @@ class GLM(AsyncGeneratorProvider, ProviderModelMixin, AuthFileMixin):
             cls.models = list(cls.model_aliases.keys())
         return cls.models
 
+    @classmethod
+    def _get_fallback_models(cls, current_model: str) -> list[str]:
+        candidates = (
+            cls.model_aliases.values()
+            if cls.model_aliases
+            else cls.models
+        )
+        return list(dict.fromkeys(
+            candidate
+            for candidate in candidates
+            if isinstance(candidate, str)
+            and candidate
+            and candidate != current_model
+        ))
+
+    @staticmethod
+    def _is_model_unavailable_error(error) -> bool:
+        if isinstance(error, str):
+            try:
+                error = json.loads(error)
+            except json.JSONDecodeError:
+                return False
+        return (
+            isinstance(error, dict)
+            and error.get("detail") == "Model not available for current user level"
+        )
+
     # ── Session (session.ts: getOrCreateChatSession) ────────────────────────
 
     @classmethod
@@ -475,54 +507,100 @@ class GLM(AsyncGeneratorProvider, ProviderModelMixin, AuthFileMixin):
                 "captcha_verify_param": await cls._get_captcha_verify_param(),
             }
 
-            # 4. Build fingerprint query string and URL (spoofing.ts)
-            url_params = cls._build_url_params(cls.api_key, user_id, conversation.chat_id)
-            query_string = urllib.parse.urlencode(url_params)
-            endpoint = f"{GLM_BASE_URL}/api/v2/chat/completions?{query_string}"
-
-            # Extract request_id and timestamp for signature
-            request_id = url_params.get("requestId", str(uuid.uuid4()))
-            timestamp = url_params.get("timestamp", str(int(time.time() * 1000)))
-
-            # 5. Retry loop for captcha errors (pipeline.ts + handler.ts)
+            # Retry a model-level denial only against other models returned by
+            # the account's model list. Each fallback gets its own chat session.
+            model_candidates = [model] + cls._get_fallback_models(model)
+            last_content = (
+                messages[-1].get("content", "")
+                if isinstance(messages[-1].get("content"), str)
+                else ""
+            )
             max_captcha_retries = 2
-            for attempt in range(max_captcha_retries + 1):
-                body_str = json.dumps(data, separators=(",", ":"))
-                headers = cls._build_headers(
-                    cls.api_key, body_str, request_id, timestamp, user_id
+            for model_index, candidate_model in enumerate(model_candidates):
+                if candidate_model != model:
+                    model = candidate_model
+                    conversation.chat_id = await cls._get_or_create_chat_session(
+                        session, model, last_content
+                    )
+                    conversation.parent_id = None
+                    conversation.completion_id = str(uuid.uuid4())
+                    conversation.message_id = str(uuid.uuid4())
+                    is_glm5 = "glm-5" in model
+                    data.update({
+                        "model": model,
+                        "chat_id": conversation.chat_id,
+                        "id": conversation.completion_id,
+                        "current_user_message_id": conversation.message_id,
+                        "current_user_message_parent_id": None,
+                    })
+                    data["features"].update({
+                        "enable_thinking": reasoning_effort and reasoning_effort != "none",
+                        "reasoning_effort": "max" if is_glm5 else "",
+                    })
+                    debug.log(f"GLM: retrying with account-listed model {model}")
+
+                # Fingerprint includes the current chat URL, so rebuild it for
+                # each new chat session.
+                url_params = cls._build_url_params(
+                    cls.api_key, user_id, conversation.chat_id
+                )
+                endpoint = (
+                    f"{GLM_BASE_URL}/api/v2/chat/completions?"
+                    f"{urllib.parse.urlencode(url_params)}"
+                )
+                request_id = url_params.get("requestId", str(uuid.uuid4()))
+                timestamp = url_params.get(
+                    "timestamp", str(int(time.time() * 1000))
                 )
 
-                async with session.post(
-                    endpoint,
-                    data=body_str,
-                    headers=headers,
-                ) as response:
-                    # HTTP-level captcha rejection (pipeline.ts)
-                    if response.status == 403 and attempt < max_captcha_retries:
-                        body = await response.text()
-                        if "FRONTEND_CAPTCHA" in body or "captcha" in body.lower():
-                            invalidate_captcha_token()
-                            data[
-                                "captcha_verify_param"
-                            ] = await cls._get_captcha_verify_param()
-                            continue
-                        await raise_for_status(response)
-
-                    await raise_for_status(response)
-
-                    # 6. Parse SSE stream (stream.ts: parseGlmSseLine)
+                model_unavailable = False
+                for attempt in range(max_captcha_retries + 1):
+                    body_str = json.dumps(data, separators=(",", ":"))
+                    headers = cls._build_headers(
+                        cls.api_key, body_str, request_id, timestamp, user_id
+                    )
+                    has_output = False
                     try:
-                        async for chunk in cls._iter_completion(response):
-                            yield chunk
-                        return
-                    except _CaptchaRequired:
-                        if attempt >= max_captcha_retries:
+                        async with session.post(
+                            endpoint,
+                            data=body_str,
+                            headers=headers,
+                        ) as response:
+                            if response.status == 403:
+                                body = await response.text()
+                                if "FRONTEND_CAPTCHA" in body or "captcha" in body.lower():
+                                    if attempt < max_captcha_retries:
+                                        invalidate_captcha_token()
+                                        data[
+                                            "captcha_verify_param"
+                                        ] = await cls._get_captcha_verify_param()
+                                        continue
+                                if cls._is_model_unavailable_error(body):
+                                    raise _ModelUnavailable(body)
+                                await raise_for_status(response, message=body)
+
+                            await raise_for_status(response)
+
+                            try:
+                                async for chunk in cls._iter_completion(response):
+                                    has_output = True
+                                    yield chunk
+                                return
+                            except _CaptchaRequired:
+                                if attempt >= max_captcha_retries:
+                                    raise
+                                invalidate_captcha_token()
+                                data[
+                                    "captcha_verify_param"
+                                ] = await cls._get_captcha_verify_param()
+                                continue
+                    except _ModelUnavailable:
+                        if has_output or model_index == len(model_candidates) - 1:
                             raise
-                        invalidate_captcha_token()
-                        data[
-                            "captcha_verify_param"
-                        ] = await cls._get_captcha_verify_param()
-                        continue
+                        model_unavailable = True
+                        break
+                if not model_unavailable:
+                    break
 
     # ── SSE stream parser (stream.ts: parseGlmSseLine) ──────────────────────
 
@@ -552,6 +630,8 @@ class GLM(AsyncGeneratorProvider, ProviderModelMixin, AuthFileMixin):
                 error_code = error.get("code") or error.get("error_code") or ""
                 if "CAPTCHA" in str(error_code):
                     raise _CaptchaRequired(error.get("detail", error_code))
+                if GLM._is_model_unavailable_error(error):
+                    raise _ModelUnavailable(json.dumps(error))
                 raise ProviderException(json.dumps(error))
 
             phase = chunk_data.get("phase", "")

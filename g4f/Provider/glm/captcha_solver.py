@@ -43,8 +43,9 @@ _BUNDLED_SDK_PATH = Path(__file__).parent / "AliyunCaptcha.js.txt"
 
 TOKEN_TTL_S = 45  # captcha_verify_param is cached for 45 seconds
 SOLVE_RETRIES = 3
-SOLVE_TIMEOUT_MS = 40_000  # hard cap for a single solve attempt
-SDK_LOAD_TIMEOUT_MS = 20_000
+PAGE_LOAD_TIMEOUT_S = 60
+SDK_LOAD_TIMEOUT_MS = 60_000
+SOLVE_TIMEOUT_MS = 90_000  # hard cap for a single solve attempt
 
 LAUNCH_ARGS = [
     "--no-sandbox",
@@ -221,9 +222,24 @@ async def _solve_once() -> str:
         # initial document request.
         await _intercept_and_fulfill(tab, page_url, html)
         debug.info("Intercept and fulfill setup complete")
-        # Navigate to the intercepted page.
-        await tab.get(page_url)
+        # Navigate to the intercepted page and allow slow browser startup/page
+        # initialization to finish before invoking the captcha SDK.
+        await asyncio.wait_for(tab.get(page_url), timeout=PAGE_LOAD_TIMEOUT_S)
         debug.info("Navigated to page URL")
+
+        page_deadline = time.monotonic() + PAGE_LOAD_TIMEOUT_S
+        while True:
+            page_ready = await tab.evaluate(
+                """document.readyState === 'complete' &&
+                   !!document.querySelector('#captcha-element') &&
+                   !!document.querySelector('#captcha-button')""",
+                await_promise=False,
+            )
+            if page_ready:
+                break
+            if time.monotonic() >= page_deadline:
+                raise TimeoutError("GLM captcha page failed to finish loading")
+            await asyncio.sleep(0.5)
 
         # Set the captcha config the same way the z.ai bundle does.
         await tab.evaluate(
@@ -236,7 +252,7 @@ async def _solve_once() -> str:
         # Wait for the SDK to expose initAliyunCaptcha.
         # The SDK is embedded directly in the HTML, so it should be available
         # immediately after the page loads.
-        waited = 0
+        sdk_deadline = time.monotonic() + SDK_LOAD_TIMEOUT_MS / 1000
         while True:
             ready = await tab.evaluate(
                 "typeof window.initAliyunCaptcha === 'function'",
@@ -246,10 +262,9 @@ async def _solve_once() -> str:
                 debug.info("Aliyun captcha SDK is ready")
                 break
             debug.info("Waiting for Aliyun captcha SDK to be ready...")
-            if waited >= SDK_LOAD_TIMEOUT_MS:
+            if time.monotonic() >= sdk_deadline:
                 raise TimeoutError("Aliyun captcha SDK failed to load")
             await asyncio.sleep(0.5)
-            waited += 500
 
         # Solve the captcha — identical JS to the TS reference.
         cfg = CAPTCHA_CONFIG
@@ -278,10 +293,13 @@ async def _solve_once() -> str:
         })
         """
 
-        param = await tab.evaluate(
-            f"{solve_js}({{'region': {cfg['region']!r}, 'prefix': {cfg['prefix']!r}, "
-            f"'sceneId': {cfg['sceneId']!r}, 'timeout': {SOLVE_TIMEOUT_MS}}})",
-            await_promise=True,
+        param = await asyncio.wait_for(
+            tab.evaluate(
+                f"{solve_js}({{'region': {cfg['region']!r}, 'prefix': {cfg['prefix']!r}, "
+                f"'sceneId': {cfg['sceneId']!r}, 'timeout': {SOLVE_TIMEOUT_MS}}})",
+                await_promise=True,
+            ),
+            timeout=SOLVE_TIMEOUT_MS / 1000 + 10,
         )
         if not isinstance(param, str) or not param:
             raise RuntimeError(f"Captcha solver returned an invalid token: {param!r}")
