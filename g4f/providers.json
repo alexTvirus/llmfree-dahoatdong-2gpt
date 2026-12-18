@@ -368,6 +368,38 @@
     "login": true
   },
   {
+    "name": "Gemini2",
+    "label": "Google Gemini 2",
+    "parent": null,
+    "image": 0,
+    "audio": 0,
+    "video": 0,
+    "vision": false,
+    "nodriver": false,
+    "hf_space": false,
+    "active_by_default": true,
+    "auth": false,
+    "login_url": null,
+    "live": 0,
+    "login": true
+  },
+  {
+    "name": "Gemini3",
+    "label": "Google Gemini 3",
+    "parent": null,
+    "image": 0,
+    "audio": 0,
+    "video": 0,
+    "vision": false,
+    "nodriver": false,
+    "hf_space": false,
+    "active_by_default": true,
+    "auth": false,
+    "login_url": null,
+    "live": 0,
+    "login": true
+  },
+  {
     "name": "GeminiCLI",
     "label": "Google Gemini CLI",
     "parent": null,

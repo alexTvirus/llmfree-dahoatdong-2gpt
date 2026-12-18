@@ -48,6 +48,7 @@ class ProviderLoader:
         "G4FSpace",
         "GLM",
         "Gemini",
+        "Gemini2",
         "GeminiCLI",
         "GeminiPro",
         "GithubCopilot",
