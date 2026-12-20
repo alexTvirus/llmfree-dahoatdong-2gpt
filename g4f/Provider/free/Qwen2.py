@@ -46,7 +46,7 @@ class Qwen2(AsyncGeneratorProvider, ProviderModelMixin):
     )
     browser_wait_timeout = 12
     temporary_ui_render_timeout = 30
-    temporary_chat_navigation_retries = 2
+    temporary_chat_navigation_retries = 5
     assistant_selectors = [
         '[data-message-author-role="assistant"]',
         '[data-role="assistant"]',
