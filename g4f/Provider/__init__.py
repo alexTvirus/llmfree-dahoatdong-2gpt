@@ -49,6 +49,7 @@ class ProviderLoader:
         "GLM",
         "Gemini",
         "Gemini2",
+        "Gemini3",
         "GeminiCLI",
         "GeminiPro",
         "GithubCopilot",

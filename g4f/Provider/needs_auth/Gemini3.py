@@ -21,7 +21,7 @@ class Conversation(JsonConversation):
 class Gemini3(Gemini):
     """Gemini web UI provider driven through a visible, persistent browser."""
 
-    label = "Google Gemini 2"
+    label = "Google Gemini 3"
     url = "https://gemini.google.com"
     working = True
     active_by_default = True
