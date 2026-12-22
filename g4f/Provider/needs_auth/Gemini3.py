@@ -224,3 +224,7 @@ class Gemini3(Gemini):
                 conversation.page_url = current_url
 
         if not reply:
+            raise RuntimeError("Gemini2: no response received")
+        if return_conversation:
+            yield conversation
+        yield FinishReason("stop")

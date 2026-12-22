@@ -31,6 +31,8 @@ BROWSER_FLAGS=(
     --no-default-browser-check
     --homepage=about:blank
     --no-pings
+    --no-sandbox
+    --disable-gpu
     --password-store=basic
     --disable-infobars
     --disable-breakpad
