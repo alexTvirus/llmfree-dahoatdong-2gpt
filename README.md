@@ -1,3 +1,22 @@
+CHÚ Ý :
+CẤU HÌNH PATH FILE EXCUTE CHROME TRONG FILE DOCKER  COMPOSE
+- G4F_BROWSER_EXECUTABLE_PATH=/home/seluser/chrome-linux/chrome
+- G4F_BROWSER_HEADLESS=false
+-------
+ta tải file chrome-linux.zip về để chung thư mục project , sau đó chạy lệnh dưới 
+để copy folder đó vào /home/seluser/chrome-linux/ , và chạy bằng file tên chrome
+nếu sau này muốn chạy các browser khác thì thay đổi cho đúng
+
+docker compose up -d --force-recreate gpt4free
+docker compose cp ./chrome-linux.zip gpt4free:/tmp/chrome-linux.zip
+docker compose exec -T gpt4free sh -lc '
+  unzip -oq /tmp/chrome-linux.zip -d /home/seluser
+  chmod +x /home/seluser/chrome-linux/chrome
+  test -x /home/seluser/chrome-linux/chrome
+  /home/seluser/chrome-linux/chrome --version
+'
+
+
 # GPT4Free (g4f)
 
 [![PyPI](https://img.shields.io/pypi/v/g4f)](https://pypi.org/project/g4f) [![Docker Hub](https://img.shields.io/badge/docker-hlohaus789%2Fg4f-blue)](https://hub.docker.com/r/hlohaus789/g4f) [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-red.svg)](https://www.gnu.org/licenses/gpl-3.0.txt) [![PyPI Downloads](https://static.pepy.tech/personalized-badge/g4f?period=total&units=INTERNATIONAL_SYSTEM&left_color=GREY&right_color=GREEN&left_text=downloads)](https://pepy.tech/projects/g4f) ![GitHub Repo stars](https://img.shields.io/github/stars/xtekky/gpt4free)
