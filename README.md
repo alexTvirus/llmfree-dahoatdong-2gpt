@@ -8,7 +8,11 @@ ta tải file chrome-linux.zip về để chung thư mục project , sau đó ch
 nếu sau này muốn chạy các browser khác thì thay đổi cho đúng
 
 docker compose up -d --force-recreate gpt4free
+
+
 docker compose cp ./chrome-linux.zip gpt4free:/tmp/chrome-linux.zip
+
+
 docker compose exec -T gpt4free sh -lc '
   unzip -oq /tmp/chrome-linux.zip -d /home/seluser
   chmod +x /home/seluser/chrome-linux/chrome
