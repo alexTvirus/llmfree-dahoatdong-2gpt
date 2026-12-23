@@ -90,12 +90,21 @@ class ChatGPT(AsyncGeneratorProvider, ProviderModelMixin):
         if conversation is None:
             conversation = Conversation(model)
 
+        debug.log(
+            f"{cls.label}: starting browser request "
+            f"(model={model}, prompt_chars={len(prompt)})"
+        )
         async with CDPSession(proxy=proxy, headless=False, user_data_dir=cls.browser_profile_dir) as session:
             if getattr(conversation, "conversation_id", None):
                 # Reopen the existing chat so the reply keeps its context.
-                await session.navigate(f"{cls.url}/c/{conversation.conversation_id}")
+                target_url = f"{cls.url}/c/{conversation.conversation_id}"
             else:
-                await session.navigate(f"{cls.url}/?temporary-chat=true")
+                target_url = f"{cls.url}/?temporary-chat=true"
+            debug.log(
+                f"{cls.label}: navigating to "
+                f"{'existing conversation' if getattr(conversation, 'conversation_id', None) else 'temporary chat'}"
+            )
+            await session.navigate(target_url)
             # Wait for the composer to appear, then replace its content
             # with the prompt and submit the form.
             for _ in range(20):
@@ -103,7 +112,9 @@ class ChatGPT(AsyncGeneratorProvider, ProviderModelMixin):
                     break
                 await asyncio.sleep(0.5)
             else:
-                raise RuntimeError("ChatGPT: composer did not appear")
+                debug.log(f"{cls.label}: composer did not appear")
+                raise RuntimeError(f"{cls.label}: composer did not appear")
+            debug.log(f"{cls.label}: composer ready")
             await session.evaluate_js(f"""
                 (() => {{
                     const editor = document.querySelector('.ProseMirror, [data-mobile-composer-prompt]');
@@ -121,13 +132,15 @@ class ChatGPT(AsyncGeneratorProvider, ProviderModelMixin):
                     return true;
                 })()
             """):
-                raise RuntimeError("ChatGPT: send button not found")
+                debug.log(f"{cls.label}: send button not found")
+                raise RuntimeError(f"{cls.label}: send button not found")
+            debug.log(f"{cls.label}: prompt submitted")
 
             # A single CDP call cannot outlast the session's 30 second
             # timeout, so a poller interval in the page collects the reply
             # while Python polls for it. The poller reads the last
-            # assistant reply ([data-assistant-markdown]) as markdown
-            # and flags itself done once the text stopped growing.
+            # latest assistant message as markdown and flags itself done
+            # once the text stopped growing.
             await session.evaluate_js("""
                 (() => {
                     const toMarkdown = (root) => {
@@ -217,16 +230,39 @@ class ChatGPT(AsyncGeneratorProvider, ProviderModelMixin):
                     };
                     window.__g4fReply = null;
                     window.__g4fDone = false;
+                    window.__g4fSelector = null;
+                    window.__g4fAssistantCount = 0;
                     let lastText = "";
                     let stableSince = 0;
                     let sawStopButton = false;
 
                     window.__g4fPoller = setInterval(() => {
-                    const messages = document.querySelectorAll(
-                        'div:has([data-conversation-role="assistant"]), [data-message-role="assistant"]'
-                    );
-                    const last = messages[messages.length - 1];
-                    const text = last ? toMarkdown(last) : "";
+                    const selectors = [
+                        '[data-message-author-role="assistant"]',
+                        '[data-conversation-role="assistant"]',
+                        '[data-message-role="assistant"]',
+                        'div:has([data-conversation-role="assistant"])'
+                    ];
+                    let text = "";
+                    let selectorUsed = null;
+                    let assistantCount = 0;
+                    for (const selector of selectors) {
+                        const messages = document.querySelectorAll(selector);
+                        assistantCount += messages.length;
+                        for (let index = messages.length - 1; index >= 0; index--) {
+                            const message = messages[index];
+                            const markdown = toMarkdown(message).trim();
+                            const plainText = (message.innerText || message.textContent || "").trim();
+                            text = markdown || plainText;
+                            if (text) {
+                                selectorUsed = selector;
+                                break;
+                            }
+                        }
+                        if (text) break;
+                    }
+                    window.__g4fSelector = selectorUsed;
+                    window.__g4fAssistantCount = assistantCount;
 
                     const generating = !!document.querySelector(
                         'button[data-testid="stop-button"], button[aria-label*="Stop generating" i]'
@@ -259,20 +295,52 @@ class ChatGPT(AsyncGeneratorProvider, ProviderModelMixin):
 
             # Stream the reply as the page collects it.
             reply = ""
-            deadline = asyncio.get_running_loop().time() + cls._reply_timeout(timeout, prompt)
+            last_logged_chars = -1
+            last_logged_diagnostics = None
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + cls._reply_timeout(timeout, prompt)
+            last_chunk_time = loop.time()
             while True:
                 state = await session.evaluate_js(
-                    "window.__g4fReply ? {text: window.__g4fReply, done: window.__g4fDone} : null"
+                    """({
+                        text: window.__g4fReply || "",
+                        done: window.__g4fDone,
+                        selector: window.__g4fSelector,
+                        assistant_count: window.__g4fAssistantCount
+                    })"""
                 )
                 if state:
-                    text = state["text"]
+                    text = state.get("text") or ""
+                    diagnostics = (state.get("selector"), state.get("assistant_count", 0))
+                    if diagnostics != last_logged_diagnostics:
+                        debug.log(
+                            f"{cls.label}: assistant elements={diagnostics[1]}, selector={diagnostics[0]}"
+                        )
+                        last_logged_diagnostics = diagnostics
                     if len(text) > len(reply):
+                        debug.log(f"{cls.label}: forwarding reply chunk to client (chars={len(text) - len(reply)})")
                         yield text[len(reply):]
                         reply = text
+                        last_chunk_time = loop.time()
+                    if len(text) > last_logged_chars:
+                        debug.log(f"{cls.label}: browser reply chars={len(text)}")
+                        last_logged_chars = len(text)
                     if state["done"]:
+                        debug.log(f"{cls.label}: browser reply completed (chars={len(text)})")
                         break
                 if asyncio.get_running_loop().time() > deadline:
-                    raise RuntimeError("ChatGPT: reply timed out")
+                    debug.log(
+                        f"{cls.label}: reply timed out (chars={len(reply)}, "
+                        f"selector={last_logged_diagnostics[0] if last_logged_diagnostics else None}, "
+                        f"assistant_elements={last_logged_diagnostics[1] if last_logged_diagnostics else 0})"
+                    )
+                    raise RuntimeError(f"{cls.label}: reply timed out")
+                if loop.time() - last_chunk_time >= 5:
+                    # Keep the outer stream-timeout wrapper alive while the
+                    # browser is generating but has not produced new text.
+                    debug.log(f"{cls.label}: sending stream keepalive")
+                    yield ""
+                    last_chunk_time = loop.time()
                 await asyncio.sleep(0.5)
 
             # Extract the ids needed to continue this conversation later.
@@ -291,9 +359,15 @@ class ChatGPT(AsyncGeneratorProvider, ProviderModelMixin):
             if ids:
                 conversation.conversation_id = ids.get("conversation_id") or conversation.conversation_id
                 conversation.message_id = ids.get("message_id") or conversation.message_id
+                debug.log(
+                    f"{cls.label}: conversation ids captured "
+                    f"(conversation={bool(conversation.conversation_id)}, message={bool(conversation.message_id)})"
+                )
 
         if not reply:
-            raise RuntimeError("ChatGPT: no reply received")
+            debug.log(f"{cls.label}: browser completed without a reply")
+            raise RuntimeError(f"{cls.label}: no reply received")
+        debug.log(f"{cls.label}: returning reply (chars={len(reply)})")
         if return_conversation:
             yield conversation
         yield FinishReason("stop")

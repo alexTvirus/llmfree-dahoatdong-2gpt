@@ -87,6 +87,7 @@ class ProviderLoader:
         "PollinationsImage",
         "Qwen",
         "Qwen2",
+        "Qwen3",
         "QwenCode",
         "SearXNG",
         "StabilityAI_SD35Large",

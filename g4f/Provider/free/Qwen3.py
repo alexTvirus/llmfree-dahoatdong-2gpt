@@ -23,7 +23,7 @@ class Conversation(JsonConversation):
 class Qwen3(AsyncGeneratorProvider, ProviderModelMixin):
     """Qwen web UI provider using a visible, persistent browser profile."""
 
-    label = "Qwen3 (Browser)"
+    label = "Qwen 3 (Browser)"
     url = "https://chat.qwen.ai"
     working = True
     active_by_default = True
@@ -42,11 +42,11 @@ class Qwen3(AsyncGeneratorProvider, ProviderModelMixin):
     default_vision_model = None
     browser_profile_dir = os.environ.get(
         "G4F_Qwen3_PROFILE_DIR",
-        str(Path.home() / ".config" / "g4f-qwen3"),
+        str(Path.home() / ".config" / "g4f-Qwen3"),
     )
     browser_wait_timeout = 12
-    temporary_ui_render_timeout = 30
-    temporary_chat_navigation_retries = 5
+    temporary_ui_render_timeout = 20
+    temporary_chat_navigation_retries = 10
     assistant_selectors = [
         '[data-message-author-role="assistant"]',
         '[data-role="assistant"]',
@@ -666,22 +666,7 @@ class Qwen3(AsyncGeneratorProvider, ProviderModelMixin):
                         "[Qwen3] Send button found; clicking it "
                         f"at ({sent['x']:.0f}, {sent['y']:.0f})"
                     )
-                    await session.call(
-                        "Input.dispatchMouseEvent",
-                        type="mousePressed",
-                        x=sent["x"],
-                        y=sent["y"],
-                        button="left",
-                        clickCount=1,
-                    )
-                    await session.call(
-                        "Input.dispatchMouseEvent",
-                        type="mouseReleased",
-                        x=sent["x"],
-                        y=sent["y"],
-                        button="left",
-                        clickCount=1,
-                    )
+                    await session.click(sent["x"], sent["y"])
                     sent_url = urlparse(sent["url"])
                     if sent_url.scheme == "https" and sent_url.hostname == "chat.qwen.ai":
                         conversation.page_url = sent["url"]

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import json
 import os
 from pathlib import Path
@@ -45,6 +46,7 @@ class Qwen2(AsyncGeneratorProvider, ProviderModelMixin):
         str(Path.home() / ".config" / "g4f-qwen2"),
     )
     browser_wait_timeout = 12
+    browser_start_timeout = 60
     temporary_ui_render_timeout = 30
     temporary_chat_navigation_retries = 5
     assistant_selectors = [
@@ -64,6 +66,35 @@ class Qwen2(AsyncGeneratorProvider, ProviderModelMixin):
         '.markdown',
         '.message-content',
     ]
+
+    @classmethod
+    @asynccontextmanager
+    async def _browser_session(cls, proxy: str):
+        debug.log("[Qwen2] Connecting to Chromium via CDP")
+        session = CDPSession(
+            proxy=proxy,
+            headless=False,
+            user_data_dir=cls.browser_profile_dir,
+        )
+        try:
+            await asyncio.wait_for(
+                session.start(), timeout=cls.browser_start_timeout
+            )
+        except asyncio.TimeoutError as error:
+            debug.error(
+                "[Qwen2] Timed out connecting to Chromium via CDP "
+                f"after {cls.browser_start_timeout}s"
+            )
+            await session.close()
+            raise TimeoutError(
+                "Qwen2: timed out connecting to the Chromium browser"
+            ) from error
+
+        debug.log("[Qwen2] Chromium CDP session is ready")
+        try:
+            yield session
+        finally:
+            await session.close()
 
     @classmethod
     def _composer_expression(cls) -> str:
@@ -483,11 +514,7 @@ class Qwen2(AsyncGeneratorProvider, ProviderModelMixin):
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("Prompt cannot be empty")
 
-        async with CDPSession(
-            proxy=proxy,
-            headless=False,
-            user_data_dir=cls.browser_profile_dir,
-        ) as session:
+        async with cls._browser_session(proxy) as session:
             temporary_chat_url = f"{cls.url}/?temporary-chat=true"
             page_has_temporary_chat = bool(
                 page_url
@@ -666,22 +693,7 @@ class Qwen2(AsyncGeneratorProvider, ProviderModelMixin):
                         "[Qwen2] Send button found; clicking it "
                         f"at ({sent['x']:.0f}, {sent['y']:.0f})"
                     )
-                    await session.call(
-                        "Input.dispatchMouseEvent",
-                        type="mousePressed",
-                        x=sent["x"],
-                        y=sent["y"],
-                        button="left",
-                        clickCount=1,
-                    )
-                    await session.call(
-                        "Input.dispatchMouseEvent",
-                        type="mouseReleased",
-                        x=sent["x"],
-                        y=sent["y"],
-                        button="left",
-                        clickCount=1,
-                    )
+                    await session.click(sent["x"], sent["y"])
                     sent_url = urlparse(sent["url"])
                     if sent_url.scheme == "https" and sent_url.hostname == "chat.qwen.ai":
                         conversation.page_url = sent["url"]

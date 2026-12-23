@@ -89,11 +89,7 @@ class Gemini2(Gemini):
                 ):
                     break
                 await asyncio.sleep(0.5)
-            else:
-                raise RuntimeError(
-                    "Gemini2: prompt composer did not appear; sign in to Gemini "
-                    "in the opened browser profile and try again"
-                )
+            
 
             baseline = await session.evaluate_js(
                 """(() => {
