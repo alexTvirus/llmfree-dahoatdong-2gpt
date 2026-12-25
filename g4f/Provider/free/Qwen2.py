@@ -52,6 +52,7 @@ class Qwen2(AsyncGeneratorProvider, ProviderModelMixin):
     browser_start_timeout = 60
     temporary_ui_render_timeout = 30
     temporary_chat_navigation_retries = 5
+    send_response_timeout = 8
     assistant_selectors = [
         '[data-message-author-role="assistant"]',
         '[data-role="assistant"]',
@@ -239,8 +240,11 @@ class Qwen2(AsyncGeneratorProvider, ProviderModelMixin):
             if (!editor) return null;
             const value = typeof editor.value === 'string'
                 ? editor.value : (editor.innerText || editor.textContent || '');
-            if (value.replace(/\\r\\n/g, '\\n').trim()
-                !== {json.dumps(prompt.strip())}) return null;
+            const text = value.replace(/\\r\\n/g, '\\n').trim();
+            const expectedPrompt = {json.dumps(prompt.strip())};
+            if (text !== expectedPrompt && !text.startsWith(expectedPrompt + '\\n')) {{
+                return null;
+            }}
             const visible = element => {{
                 const style = getComputedStyle(element);
                 const rect = element.getBoundingClientRect();
@@ -290,16 +294,123 @@ class Qwen2(AsyncGeneratorProvider, ProviderModelMixin):
                         || button.hasAttribute('disabled')
                         || button.getAttribute('aria-disabled') === 'true'
                         || button.closest('[aria-disabled="true"]')) continue;
+                    button.scrollIntoView({{block: 'center', inline: 'center'}});
                     const rect = button.getBoundingClientRect();
-                    return {{
+                    const position = {{
                         x: rect.left + rect.width / 2,
                         y: rect.top + rect.height / 2,
                         url: location.href
                     }};
+                    button.click();
+                    return position;
                 }}
             }}
             return null;
         }})()"""
+
+    @classmethod
+    async def _prompt_is_in_composer(
+        cls, session: CDPSession, prompt: str
+    ) -> bool:
+        return await session.evaluate_js(
+            f"""(() => {{
+                const editor = {cls._composer_expression()};
+                if (!editor) return false;
+                const value = typeof editor.value === 'string'
+                    ? editor.value : (editor.innerText || editor.textContent || '');
+                const text = value.replace(/\\r\\n/g, '\\n').trim();
+                const expectedPrompt = {json.dumps(prompt.strip())};
+                return text === expectedPrompt
+                    || text.startsWith(expectedPrompt + '\\n');
+            }})()"""
+        )
+
+    @classmethod
+    async def _press_enter(cls, session: CDPSession) -> None:
+        focused = await session.evaluate_js(
+            f"""(() => {{
+                const editor = {cls._composer_expression()};
+                if (!editor) return false;
+                editor.focus();
+                return document.activeElement === editor
+                    || editor.contains(document.activeElement);
+            }})()"""
+        )
+        if not focused:
+            raise RuntimeError("Qwen2: chat prompt field is not available for retry")
+        await session.call(
+            "Input.dispatchKeyEvent",
+            type="keyDown",
+            key="Enter",
+            code="Enter",
+            windowsVirtualKeyCode=13,
+        )
+        await session.call(
+            "Input.dispatchKeyEvent",
+            type="keyUp",
+            key="Enter",
+            code="Enter",
+            windowsVirtualKeyCode=13,
+        )
+
+    @classmethod
+    async def _wait_for_response_start(
+        cls,
+        session: CDPSession,
+        baseline: dict,
+        prompt: str,
+        timeout: float,
+    ) -> bool:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while True:
+            state = await session.evaluate_js(
+                cls._assistant_state_expression(prompt, include_generation=True)
+            )
+            if (
+                state.get("generating")
+                or state.get("count", 0) > baseline.get("count", 0)
+                or (
+                    state.get("text")
+                    and state["text"] != baseline.get("text", "")
+                )
+            ):
+                return True
+            if loop.time() >= deadline:
+                return False
+            await asyncio.sleep(0.5)
+
+    @classmethod
+    async def _retry_send_if_unacknowledged(
+        cls,
+        session: CDPSession,
+        baseline: dict,
+        prompt: str,
+        initial_click: bool = True,
+    ) -> None:
+        if initial_click:
+            if await cls._wait_for_response_start(
+                session, baseline, prompt, cls.send_response_timeout
+            ):
+                return
+            if not await cls._prompt_is_in_composer(session, prompt):
+                return
+
+        _log("[Qwen2] No response detected; retrying with Enter")
+        await cls._press_enter(session)
+        if await cls._wait_for_response_start(
+            session, baseline, prompt, cls.send_response_timeout
+        ):
+            return
+        if not await cls._prompt_is_in_composer(session, prompt):
+            return
+
+        sent = await session.evaluate_js(cls._send_button_expression(prompt))
+        if isinstance(sent, dict):
+            _log(
+                "[Qwen2] No response detected after Enter; clicked the send "
+                "button again through the page"
+            )
 
     @staticmethod
     async def _close_auth_layout(session: CDPSession) -> bool:
@@ -693,10 +804,9 @@ class Qwen2(AsyncGeneratorProvider, ProviderModelMixin):
                 )
                 if isinstance(sent, dict):
                     _log(
-                        "[Qwen2] Send button found; clicking it "
+                        "[Qwen2] Send button found; clicking it through the page "
                         f"at ({sent['x']:.0f}, {sent['y']:.0f})"
                     )
-                    await session.click(sent["x"], sent["y"])
                     sent_url = urlparse(sent["url"])
                     if sent_url.scheme == "https" and sent_url.hostname == "chat.qwen.ai":
                         conversation.page_url = sent["url"]
@@ -713,11 +823,16 @@ class Qwen2(AsyncGeneratorProvider, ProviderModelMixin):
                         "[Qwen2] Prompt was entered but no usable send button appeared "
                         f"within {cls.browser_wait_timeout}s"
                     )
-                    raise RuntimeError(
-                        "Qwen2: send button did not become ready after entering the prompt"
+                    _log(
+                        "[Qwen2] No usable send button appeared; trying Enter "
+                        "before retrying button detection"
                     )
+                    break
                 await asyncio.sleep(0.2)
 
+            await cls._retry_send_if_unacknowledged(
+                session, baseline, prompt, initial_click=isinstance(sent, dict)
+            )
             yield ProviderInfo(**cls.get_dict(), model=model)
 
             reply = ""
