@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import json
 import os
 from pathlib import Path
@@ -9,9 +10,12 @@ from urllib.parse import urlparse
 from ...providers.response import FinishReason, JsonConversation, ProviderInfo
 from ...requests.cdp import CDPSession
 from ...typing import AsyncResult, Messages
-from ... import debug
 from ..base_provider import AsyncGeneratorProvider, ProviderModelMixin
 from ..helper import format_prompt, get_last_user_message
+
+
+def _log(*messages) -> None:
+    print(*messages, flush=True)
 
 
 class Conversation(JsonConversation):
@@ -45,8 +49,9 @@ class Qwen3(AsyncGeneratorProvider, ProviderModelMixin):
         str(Path.home() / ".config" / "g4f-Qwen3"),
     )
     browser_wait_timeout = 12
-    temporary_ui_render_timeout = 20
-    temporary_chat_navigation_retries = 10
+    browser_start_timeout = 60
+    temporary_ui_render_timeout = 30
+    temporary_chat_navigation_retries = 5
     assistant_selectors = [
         '[data-message-author-role="assistant"]',
         '[data-role="assistant"]',
@@ -64,6 +69,35 @@ class Qwen3(AsyncGeneratorProvider, ProviderModelMixin):
         '.markdown',
         '.message-content',
     ]
+
+    @classmethod
+    @asynccontextmanager
+    async def _browser_session(cls, proxy: str):
+        _log("[Qwen3] Connecting to Chromium via CDP")
+        session = CDPSession(
+            proxy=proxy,
+            headless=False,
+            user_data_dir=cls.browser_profile_dir,
+        )
+        try:
+            await asyncio.wait_for(
+                session.start(), timeout=cls.browser_start_timeout
+            )
+        except asyncio.TimeoutError as error:
+            _log(
+                "[Qwen3] Timed out connecting to Chromium via CDP "
+                f"after {cls.browser_start_timeout}s"
+            )
+            await session.close()
+            raise TimeoutError(
+                "Qwen3: timed out connecting to the Chromium browser"
+            ) from error
+
+        _log("[Qwen3] Chromium CDP session is ready")
+        try:
+            yield session
+        finally:
+            await session.close()
 
     @classmethod
     def _composer_expression(cls) -> str:
@@ -370,7 +404,7 @@ class Qwen3(AsyncGeneratorProvider, ProviderModelMixin):
                         "Qwen3: browser connection was lost again while reading "
                         "the response; keep the Qwen browser open and retry."
                     ) from error
-                debug.info("[Qwen3] Browser connection lost; reconnecting to the current chat.")
+                _log("[Qwen3] Browser connection lost; reconnecting to the current chat.")
                 async with CDPSession(
                     proxy=proxy,
                     headless=False,
@@ -483,11 +517,7 @@ class Qwen3(AsyncGeneratorProvider, ProviderModelMixin):
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("Prompt cannot be empty")
 
-        async with CDPSession(
-            proxy=proxy,
-            headless=False,
-            user_data_dir=cls.browser_profile_dir,
-        ) as session:
+        async with cls._browser_session(proxy) as session:
             temporary_chat_url = f"{cls.url}/?temporary-chat=true"
             page_has_temporary_chat = bool(
                 page_url
@@ -496,7 +526,7 @@ class Qwen3(AsyncGeneratorProvider, ProviderModelMixin):
             )
             target_url = page_url if page_has_temporary_chat else temporary_chat_url
             require_temporary_chat = True
-            debug.log(f"[Qwen3] Navigating to {target_url}")
+            _log(f"[Qwen3] Navigating to {target_url}")
             try:
                 await session.navigate(target_url)
             except TimeoutError as error:
@@ -516,7 +546,7 @@ class Qwen3(AsyncGeneratorProvider, ProviderModelMixin):
             loop = asyncio.get_running_loop()
             navigation_retries = 0
             while True:
-                debug.log(
+                _log(
                     "[Qwen3] Navigation returned: "
                     f"url={initial_page['url']}, "
                     f"readyState={initial_page['readyState']}, "
@@ -534,7 +564,7 @@ class Qwen3(AsyncGeneratorProvider, ProviderModelMixin):
                         f"{navigation_retries} retries: {initial_page['url']}"
                     )
                 navigation_retries += 1
-                debug.log(
+                _log(
                     "[Qwen3] Page is complete but temporary-chat=true is missing; "
                     f"navigating again to {target_url} "
                     f"(retry {navigation_retries}/"
@@ -582,7 +612,7 @@ class Qwen3(AsyncGeneratorProvider, ProviderModelMixin):
                     and not page_state["temporaryChat"]
                 ):
                     if navigation_retries >= cls.temporary_chat_navigation_retries:
-                        debug.error(
+                        _log(
                             "[Qwen3] Temporary chat URL was lost after navigation "
                             f"retries: {page_state['url']}"
                         )
@@ -591,7 +621,7 @@ class Qwen3(AsyncGeneratorProvider, ProviderModelMixin):
                             f"{page_state['url']}"
                         )
                     navigation_retries += 1
-                    debug.log(
+                    _log(
                         "[Qwen3] Loaded page no longer has temporary-chat=true; "
                         f"navigating again to {target_url} "
                         f"(retry {navigation_retries}/"
@@ -616,7 +646,7 @@ class Qwen3(AsyncGeneratorProvider, ProviderModelMixin):
                 ):
                     ready_checks += 1
                     if ready_checks >= 2:
-                        debug.log(
+                        _log(
                             "[Qwen3] Temporary chat page and prompt composer are ready: "
                             f"url={page_state['url']}, "
                             f"temporary-chat=true={page_state['temporaryChat']}"
@@ -629,13 +659,13 @@ class Qwen3(AsyncGeneratorProvider, ProviderModelMixin):
                         and not page_state["composerReady"]
                         and not reported_composer_wait
                     ):
-                        debug.log(
+                        _log(
                             "[Qwen3] Page loaded, waiting for the prompt composer: "
                             f"url={page_state['url']}"
                         )
                         reported_composer_wait = True
                 if loop.time() >= ready_deadline:
-                    debug.error(
+                    _log(
                         "[Qwen3] Timed out waiting for the temporary chat page "
                         f"or prompt composer: url={page_state['url']}, "
                         f"documentReady={page_state['documentReady']}, "
@@ -648,12 +678,12 @@ class Qwen3(AsyncGeneratorProvider, ProviderModelMixin):
                 await asyncio.sleep(0.4)
 
             baseline = await session.evaluate_js(cls._assistant_state_expression(prompt))
-            debug.log(
+            _log(
                 f"[Qwen3] Entering prompt in the detected composer "
                 f"(length={len(prompt)})"
             )
             await cls._enter_prompt(session, prompt)
-            debug.log("[Qwen3] Prompt entered and verified; looking for the send button")
+            _log("[Qwen3] Prompt entered and verified; looking for the send button")
             send_deadline = loop.time() + cls.browser_wait_timeout
             reported_send_wait = False
             while True:
@@ -662,7 +692,7 @@ class Qwen3(AsyncGeneratorProvider, ProviderModelMixin):
                     cls._send_button_expression(prompt)
                 )
                 if isinstance(sent, dict):
-                    debug.log(
+                    _log(
                         "[Qwen3] Send button found; clicking it "
                         f"at ({sent['x']:.0f}, {sent['y']:.0f})"
                     )
@@ -670,16 +700,16 @@ class Qwen3(AsyncGeneratorProvider, ProviderModelMixin):
                     sent_url = urlparse(sent["url"])
                     if sent_url.scheme == "https" and sent_url.hostname == "chat.qwen.ai":
                         conversation.page_url = sent["url"]
-                    debug.log("[Qwen3] Send button clicked")
+                    _log("[Qwen3] Send button clicked")
                     break
                 if not reported_send_wait:
-                    debug.log(
+                    _log(
                         "[Qwen3] Prompt is present; waiting for an enabled, visible "
                         "send button"
                     )
                     reported_send_wait = True
                 if loop.time() >= send_deadline:
-                    debug.error(
+                    _log(
                         "[Qwen3] Prompt was entered but no usable send button appeared "
                         f"within {cls.browser_wait_timeout}s"
                     )
