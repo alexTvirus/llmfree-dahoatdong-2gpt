@@ -48,10 +48,10 @@ class Qwen2(AsyncGeneratorProvider, ProviderModelMixin):
         "G4F_QWEN2_PROFILE_DIR",
         str(Path.home() / ".config" / "g4f-qwen2"),
     )
+    browser_target_id = None
     browser_wait_timeout = 12
     browser_start_timeout = 60
     temporary_ui_render_timeout = 30
-    temporary_chat_navigation_retries = 5
     send_response_timeout = 8
     assistant_selectors = [
         '[data-message-author-role="assistant"]',
@@ -79,6 +79,8 @@ class Qwen2(AsyncGeneratorProvider, ProviderModelMixin):
             proxy=proxy,
             headless=False,
             user_data_dir=cls.browser_profile_dir,
+            target_id=cls.browser_target_id,
+            reuse_target_url_prefix=f"{cls.url}/",
         )
         try:
             await asyncio.wait_for(
@@ -95,10 +97,109 @@ class Qwen2(AsyncGeneratorProvider, ProviderModelMixin):
             ) from error
 
         _log("[Qwen2] Chromium CDP session is ready")
+        session.preserve_target = True
+        cls.browser_target_id = session.target_id
         try:
             yield session
         finally:
             await session.close()
+
+    @classmethod
+    async def _toggle_temporary_chat(
+        cls, session: CDPSession, enabled: bool
+    ) -> str:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + cls.temporary_ui_render_timeout
+        clicked = False
+        while True:
+            state = await session.evaluate_js(
+                f"""(() => {{
+                    const url = new URL(location.href);
+                    const temporary = url.searchParams.get('temporary-chat') === 'true';
+                    const ready = document.readyState === 'complete';
+                    const basePage = url.origin === 'https://chat.qwen.ai'
+                        && url.pathname === '/'
+                        && !url.search
+                        && !url.hash;
+                    const visible = element => element
+                        && element.getClientRects().length > 0
+                        && getComputedStyle(element).visibility !== 'hidden'
+                        && getComputedStyle(element).display !== 'none'
+                        && !element.disabled;
+                    if (({str(enabled).lower()} ? temporary : basePage) && ready) {{
+                        return {{done: true, url: location.href}};
+                    }}
+                    const button = document.querySelector(
+                        'button[aria-label="Temporary Chat"]'
+                    );
+                    if ({str(not clicked).lower()} && ready && visible(button)) {{
+                        button.click();
+                        return {{clicked: true, url: location.href}};
+                    }}
+                    return {{url: location.href}};
+                }})()"""
+            )
+            if state.get("done"):
+                return state["url"]
+            clicked = clicked or bool(state.get("clicked"))
+            if loop.time() >= deadline:
+                target = "temporary chat" if enabled else "the base chat page"
+                raise TimeoutError(f"Qwen2: timed out switching to {target}")
+            await asyncio.sleep(0.4)
+
+    @classmethod
+    async def _enter_temporary_chat(cls, session: CDPSession) -> str:
+        base_url = f"{cls.url}/"
+        current_url = await session.evaluate_js("location.href")
+        current = urlparse(current_url)
+        is_base_page = (
+            current.scheme == "https"
+            and current.hostname == "chat.qwen.ai"
+            and current.port in (None, 443)
+            and current.path in ("", "/")
+            and not current.query
+            and not current.fragment
+        )
+        if not is_base_page:
+            _log(f"[Qwen2] Returning the existing tab to {base_url}")
+            try:
+                await session.navigate(base_url)
+            except TimeoutError as error:
+                raise RuntimeError(
+                    "Qwen2: browser timed out while returning to the base chat page."
+                ) from error
+            current_url = await session.evaluate_js("location.href")
+            current = urlparse(current_url)
+            if (
+                current.scheme != "https"
+                or current.hostname != "chat.qwen.ai"
+                or current.port not in (None, 443)
+                or current.path not in ("", "/")
+                or current.query
+                or current.fragment
+            ):
+                raise RuntimeError(
+                    f"Qwen2: navigation did not reach the base chat URL: {current_url}"
+                )
+        temporary_url = await cls._toggle_temporary_chat(session, enabled=True)
+        _log(f"[Qwen2] Temporary chat is ready: {temporary_url}")
+        return temporary_url
+
+    @classmethod
+    async def _leave_temporary_chat(cls, session: CDPSession) -> None:
+        base_url = await cls._toggle_temporary_chat(session, enabled=False)
+        current = urlparse(base_url)
+        if (
+            current.scheme != "https"
+            or current.hostname != "chat.qwen.ai"
+            or current.path not in ("", "/")
+            or current.query
+            or current.fragment
+        ):
+            raise RuntimeError(
+                f"Qwen2: temporary chat did not return to the base URL: {base_url}"
+            )
+        _log(f"[Qwen2] Temporary chat closed: {base_url}")
 
     @classmethod
     def _composer_expression(cls) -> str:
@@ -434,17 +535,28 @@ class Qwen2(AsyncGeneratorProvider, ProviderModelMixin):
         selectors = json.dumps(cls.assistant_selectors)
         prompt_value = json.dumps(prompt.strip())
         generating = """
-            generating: !!document.querySelector(
-                'button[aria-label*="stop" i], ' +
-                'button[data-testid*="stop" i], ' +
-                'button[data-test-id*="stop" i], ' +
-                'button[title*="stop" i], ' +
-                'button[aria-label*="停止"], ' +
-                '[class*="stop-generating" i]'
-            ),
+            generating: (() => {
+                const selector =
+                    'button[aria-label*="stop" i], ' +
+                    'button[data-testid*="stop" i], ' +
+                    'button[data-test-id*="stop" i], ' +
+                    'button[title*="stop" i], ' +
+                    'button[aria-label*="停止"], ' +
+                    '[class*="stop-generating" i]';
+                return [...document.querySelectorAll(selector)].some(element => {
+                    const style = getComputedStyle(element);
+                    const rect = element.getBoundingClientRect();
+                    return element.getClientRects().length > 0
+                        && style.visibility !== 'hidden'
+                        && style.display !== 'none'
+                        && Number(style.opacity) > 0
+                        && rect.width > 0
+                        && rect.height > 0;
+                });
+            })(),
             url: location.href
         """ if include_generation else ""
-        return f"""(() => {{
+        return f"""(async () => {{
             const selectors = {selectors};
             const prompt = {prompt_value};
             const nodes = [];
@@ -473,15 +585,142 @@ class Qwen2(AsyncGeneratorProvider, ProviderModelMixin):
             }}
             candidates = candidates.filter(node => {{
                 const text = (node.innerText || '').trim();
-                return text && (!prompt || text !== prompt);
+                const hasJsonBlock = node.querySelector(
+                    '.qwen-markdown-code-body.json'
+                );
+                return (text || hasJsonBlock) && (!prompt || text !== prompt);
             }});
-            const last = candidates[candidates.length - 1];
+            const messageRoots = candidates.filter(node =>
+                !candidates.some(other =>
+                    other !== node && other.contains(node)
+                )
+            );
+            const last = messageRoots[messageRoots.length - 1];
+            const jsonBlocks = last
+                ? [...last.querySelectorAll('.qwen-markdown-code-body.json')]
+                : [];
+            let text;
+            let copyButton = null;
+            let copyButtonState = 'not-found';
+            let jsonPreview = '';
+            if (jsonBlocks.length) {{
+                const jsonBlock = jsonBlocks[jsonBlocks.length - 1];
+                const buttonSelector =
+                    'button[aria-label="Copy"]' +
+                    '[class*="qwen-chat-v2-btn"]' +
+                    '[class*="qwen-chat-v2-btn-text"]';
+                let scope = jsonBlock.parentElement;
+                while (scope && last.contains(scope)) {{
+                    const headers = [
+                        ...(scope.matches('[class*="qwen-markdown-code-header-actions"]')
+                            ? [scope] : []),
+                        ...scope.querySelectorAll(
+                            '[class*="qwen-markdown-code-header-actions"]'
+                        )
+                    ];
+                    const buttons = headers.flatMap(header =>
+                        [...header.querySelectorAll(buttonSelector)]
+                    );
+                    if (buttons.length) copyButtonState = 'not-visible';
+                    const visibleButton = buttons.find(button => {{
+                        const style = getComputedStyle(button);
+                        const rect = button.getBoundingClientRect();
+                        const inViewport = rect.bottom > 0
+                            && rect.right > 0
+                            && rect.top < window.innerHeight
+                            && rect.left < window.innerWidth;
+                        return button.getClientRects().length > 0
+                            && style.visibility !== 'hidden'
+                            && style.display !== 'none'
+                            && style.pointerEvents !== 'none'
+                            && Number(style.opacity) > 0
+                            && rect.width > 0
+                            && rect.height > 0
+                            && inViewport
+                            && !button.disabled
+                            && button.getAttribute('aria-disabled') !== 'true';
+                    }});
+                    if (visibleButton) {{
+                        const rect = visibleButton.getBoundingClientRect();
+                        if (rect.width && rect.height) {{
+                            copyButton = {{
+                                x: rect.left + rect.width / 2,
+                                y: rect.top + rect.height / 2
+                            }};
+                            copyButtonState = 'ready';
+                        }}
+                        break;
+                    }}
+                    if (scope === last) break;
+                    scope = scope.parentElement;
+                }}
+                const editor = jsonBlock.querySelector(
+                    '[class*="view-lines"][class*="monaco-mouse-cursor-text"]'
+                );
+                const visibleLines = editor
+                    ? [...editor.querySelectorAll('.view-line[data-line-number]')]
+                    : [];
+                jsonPreview = visibleLines.map(line =>
+                    `${{line.getAttribute('data-line-number')}}:${{
+                        line.innerText || line.textContent || ''
+                    }}`
+                ).join('\\n');
+            }} else {{
+                text = last ? (last.innerText || '').trim() : '';
+            }}
             return {{
-                count: candidates.length,
-                text: last ? (last.innerText || '').trim() : '',
+                count: messageRoots.length,
+                text,
+                jsonBlock: jsonBlocks.length > 0,
+                copyButton,
+                copyButtonState,
+                jsonPreview,
                 {generating}
             }};
         }})()"""
+
+    @classmethod
+    async def _copy_json_from_clipboard(
+        cls, session: CDPSession, button: dict
+    ) -> tuple[str, bool]:
+        _log(
+            "[Qwen2] JSON Copy: clicking Qwen's Copy button via CDP "
+            f"at ({button['x']:.0f}, {button['y']:.0f})"
+        )
+        await session.click(round(button["x"]), round(button["y"]))
+        _log("[Qwen2] JSON Copy: CDP click sent; reading clipboard")
+        await asyncio.sleep(0.1)
+        try:
+            copied = await session.evaluate_js("navigator.clipboard.readText()")
+        except Exception as error:
+            _log(
+                "[Qwen2] JSON Copy: clipboard read failed "
+                f"({type(error).__name__}: {error})"
+            )
+            raise RuntimeError(
+                "Qwen2: could not read the JSON copied by Qwen; "
+                "allow clipboard access for chat.qwen.ai and retry."
+            ) from error
+        if not isinstance(copied, str):
+            _log(
+                "[Qwen2] JSON Copy: clipboard read returned no string "
+                f"(type={type(copied).__name__})"
+            )
+            raise RuntimeError("Qwen2: Qwen's Copy button returned no text")
+        copied = copied.strip()
+        try:
+            json.loads(copied)
+        except json.JSONDecodeError:
+            _log(
+                "[Qwen2] JSON Copy: clipboard read succeeded "
+                f"(characters={len(copied)}, valid_json=no)"
+            )
+            return copied, False
+        _log(
+            "[Qwen2] JSON Copy: clipboard read succeeded "
+            f"(characters={len(copied)}, valid_json=yes)"
+        )
+        return copied, True
 
     @classmethod
     async def _stream_reply(
@@ -500,6 +739,14 @@ class Qwen2(AsyncGeneratorProvider, ProviderModelMixin):
         previous_text = ""
         stable_since = None
         saw_generating = False
+        json_incomplete = False
+        json_block_reported = False
+        copy_button_missing_reported = False
+        copy_button_detected_reported = False
+        previous_clipboard_status = None
+        previous_json_preview = None
+        json_preview_stable_since = None
+        previous_json_wait_status = None
 
         while True:
             try:
@@ -516,15 +763,18 @@ class Qwen2(AsyncGeneratorProvider, ProviderModelMixin):
                         "the response; keep the Qwen browser open and retry."
                     ) from error
                 _log("[Qwen2] Browser connection lost; reconnecting to the current chat.")
-                async with CDPSession(
-                    proxy=proxy,
-                    headless=False,
-                    user_data_dir=cls.browser_profile_dir,
-                ) as recovered_session:
+                async with cls._browser_session(proxy) as recovered_session:
                     try:
-                        await recovered_session.navigate(
-                            conversation.page_url or f"{cls.url}/"
+                        recovered_url = await recovered_session.evaluate_js(
+                            "location.href"
                         )
+                        if not (
+                            isinstance(recovered_url, str)
+                            and recovered_url.startswith(f"{cls.url}/")
+                        ):
+                            await recovered_session.navigate(
+                                conversation.page_url or f"{cls.url}/"
+                            )
                         composer_deadline = loop.time() + cls.browser_wait_timeout
                         while True:
                             await cls._close_auth_layout(recovered_session)
@@ -565,32 +815,118 @@ class Qwen2(AsyncGeneratorProvider, ProviderModelMixin):
                     conversation.page_url = current_url
 
             text = state.get("text", "")
-            is_new_reply = (
-                state.get("count", 0) > baseline.get("count", 0)
-                or (text and text != baseline.get("text", ""))
-            )
+            json_block = state.get("jsonBlock", False)
+            if json_block:
+                if not json_block_reported:
+                    _log("[Qwen2] JSON Copy: Qwen JSON code block detected")
+                    json_block_reported = True
+                preview = state.get("jsonPreview", "")
+                generation_active = bool(state.get("generating"))
+                wait_status = (
+                    "generating" if generation_active else "generation-ended",
+                    len(preview),
+                    state.get("copyButtonState", "unknown"),
+                )
+                if wait_status != previous_json_wait_status:
+                    previous_json_wait_status = wait_status
+                    _log(
+                        "[Qwen2] JSON Copy: waiting status "
+                        f"generation={wait_status[0]}, "
+                        f"monaco_visible_chars={wait_status[1]}, "
+                        f"copy_button={wait_status[2]}"
+                    )
+
+                if generation_active:
+                    previous_json_preview = preview
+                    json_preview_stable_since = None
+                else:
+                    if preview != previous_json_preview:
+                        previous_json_preview = preview
+                        json_preview_stable_since = loop.time()
+                    elif json_preview_stable_since is None:
+                        json_preview_stable_since = loop.time()
+
+                    if (
+                        json_preview_stable_since is not None
+                        and loop.time() - json_preview_stable_since >= 2
+                    ):
+                        button = state.get("copyButton")
+                        if isinstance(button, dict):
+                            if not copy_button_detected_reported:
+                                _log(
+                                    "[Qwen2] JSON Copy: generation ended and "
+                                    "Monaco content is stable; Copy button ready"
+                                )
+                                copy_button_detected_reported = True
+                            text, valid_json = await cls._copy_json_from_clipboard(
+                                session, button
+                            )
+                            clipboard_status = (valid_json, len(text))
+                            if clipboard_status != previous_clipboard_status:
+                                previous_clipboard_status = clipboard_status
+                                _log(
+                                    "[Qwen2] JSON Copy: clipboard candidate "
+                                    f"characters={len(text)}, "
+                                    f"valid_json={'yes' if valid_json else 'no'}"
+                                )
+                            if not valid_json:
+                                raise RuntimeError(
+                                    "Qwen2: Copy button returned incomplete or "
+                                    "invalid JSON after generation completed"
+                                )
+                            _log(
+                                "[Qwen2] JSON Copy: returning copied JSON to client "
+                                f"(characters={len(text)})"
+                            )
+                            yield text
+                            return
+                        if not copy_button_missing_reported:
+                            _log(
+                                "[Qwen2] JSON Copy: generation ended and Monaco "
+                                "content is stable, but the Copy button is not "
+                                "visible/detectable yet"
+                            )
+                            copy_button_missing_reported = True
+                json_incomplete = True
+                is_new_reply = False
+            else:
+                json_incomplete = False
+                previous_json_preview = None
+                json_preview_stable_since = None
+                previous_json_wait_status = None
+                copy_button_missing_reported = False
+                is_new_reply = (
+                    state.get("count", 0) > baseline.get("count", 0)
+                    or (text and text != baseline.get("text", ""))
+                )
             if is_new_reply and text:
-                if text.startswith(reply):
-                    if len(text) > len(reply):
-                        yield text[len(reply):]
-                elif text != reply:
-                    yield text
                 reply = text
 
             if state.get("generating"):
                 saw_generating = True
+            if json_incomplete:
                 stable_since = None
             elif is_new_reply and text:
-                if text != previous_text:
+                if text != previous_text or stable_since is None:
                     stable_since = loop.time()
-                elif stable_since is None:
-                    stable_since = loop.time()
-                quiet_period = 2 if saw_generating else 8
+                quiet_period = (
+                    3 if state.get("generating")
+                    else (2 if saw_generating else 8)
+                )
                 if loop.time() - stable_since >= quiet_period:
+                    yield text
                     return
 
             previous_text = text
             if loop.time() >= response_deadline:
+                if json_incomplete:
+                    _log(
+                        "[Qwen2] JSON Copy: timed out before valid JSON was "
+                        "available from the clipboard"
+                    )
+                    raise TimeoutError(
+                        "Qwen2: could not read complete JSON from Qwen's Copy button"
+                    )
                 raise TimeoutError("Qwen2: response timed out")
             await asyncio.sleep(0.5)
 
@@ -628,219 +964,134 @@ class Qwen2(AsyncGeneratorProvider, ProviderModelMixin):
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("Prompt cannot be empty")
 
+        reply = ""
         async with cls._browser_session(proxy) as session:
-            temporary_chat_url = f"{cls.url}/?temporary-chat=true"
-            page_has_temporary_chat = bool(
-                page_url
-                and urlparse(page_url).query
-                and "temporary-chat=true" in urlparse(page_url).query.split("&")
-            )
-            target_url = page_url if page_has_temporary_chat else temporary_chat_url
-            require_temporary_chat = True
-            _log(f"[Qwen2] Navigating to {target_url}")
+            temporary_chat_active = False
             try:
-                await session.navigate(target_url)
-            except TimeoutError as error:
-                raise RuntimeError(
-                    "Qwen2: browser timed out while navigating to the chat page."
-                ) from error
-
-            initial_page = await session.evaluate_js(
-                """(() => ({
-                    url: location.href,
-                    readyState: document.readyState,
-                    temporaryChat: new URL(location.href).searchParams.get(
-                        'temporary-chat'
-                    ) === 'true'
-                }))()"""
-            )
-            loop = asyncio.get_running_loop()
-            navigation_retries = 0
-            while True:
-                _log(
-                    "[Qwen2] Navigation returned: "
-                    f"url={initial_page['url']}, "
-                    f"readyState={initial_page['readyState']}, "
-                    f"temporary-chat=true={initial_page['temporaryChat']}"
-                )
-                if not (
-                    require_temporary_chat
-                    and initial_page["readyState"] == "complete"
-                    and not initial_page["temporaryChat"]
-                ):
-                    break
-                if navigation_retries >= cls.temporary_chat_navigation_retries:
-                    raise RuntimeError(
-                        "[Qwen2] Qwen redirected away from temporary chat after "
-                        f"{navigation_retries} retries: {initial_page['url']}"
+                temporary_url = await cls._enter_temporary_chat(session)
+                temporary_chat_active = True
+                conversation.page_url = temporary_url
+                loop = asyncio.get_running_loop()
+                ready_deadline = loop.time() + cls.temporary_ui_render_timeout
+                ready_checks = 0
+                reported_composer_wait = False
+                while True:
+                    await cls._close_auth_layout(session)
+                    page_state = await session.evaluate_js(
+                        f"""(() => ({{
+                            documentReady: document.readyState === 'complete',
+                            composerReady: !!({cls._composer_expression()}),
+                            url: location.href,
+                            temporaryChat: new URL(location.href).searchParams.get(
+                                'temporary-chat'
+                            ) === 'true'
+                        }}))()"""
                     )
-                navigation_retries += 1
-                _log(
-                    "[Qwen2] Page is complete but temporary-chat=true is missing; "
-                    f"navigating again to {target_url} "
-                    f"(retry {navigation_retries}/"
-                    f"{cls.temporary_chat_navigation_retries})"
-                )
-                try:
-                    await session.navigate(target_url)
-                except TimeoutError as error:
-                    raise RuntimeError(
-                        "Qwen2: browser timed out while retrying temporary-chat navigation."
-                    ) from error
-                initial_page = await session.evaluate_js(
-                    """(() => ({
-                        url: location.href,
-                        readyState: document.readyState,
-                        temporaryChat: new URL(location.href).searchParams.get(
-                            'temporary-chat'
-                        ) === 'true'
-                    }))()"""
-                )
-
-            ready_deadline = loop.time() + cls.temporary_ui_render_timeout
-            ready_checks = 0
-            reported_composer_wait = False
-            while True:
-                await cls._close_auth_layout(session)
-                page_state = await session.evaluate_js(
-                    f"""(() => ({{
-                        documentReady: document.readyState === 'complete',
-                        composerReady: !!({cls._composer_expression()}),
-                        url: location.href,
-                        temporaryChat: new URL(location.href).searchParams.get(
-                            'temporary-chat'
-                        ) === 'true'
-                    }}))()"""
-                )
-                current = urlparse(page_state["url"])
-                if current.scheme != "https" or current.hostname != "chat.qwen.ai":
-                    raise RuntimeError(
-                        f"Qwen2: navigation left the Qwen chat site: {page_state['url']}"
-                    )
-                if (
-                    require_temporary_chat
-                    and page_state["documentReady"]
-                    and not page_state["temporaryChat"]
-                ):
-                    if navigation_retries >= cls.temporary_chat_navigation_retries:
-                        _log(
-                            "[Qwen2] Temporary chat URL was lost after navigation "
-                            f"retries: {page_state['url']}"
-                        )
+                    current = urlparse(page_state["url"])
+                    if (
+                        current.scheme != "https"
+                        or current.hostname != "chat.qwen.ai"
+                        or current.port not in (None, 443)
+                    ):
                         raise RuntimeError(
-                            "[Qwen2] Qwen redirected away from temporary chat: "
+                            "Qwen2: navigation left the Qwen chat site: "
                             f"{page_state['url']}"
                         )
-                    navigation_retries += 1
-                    _log(
-                        "[Qwen2] Loaded page no longer has temporary-chat=true; "
-                        f"navigating again to {target_url} "
-                        f"(retry {navigation_retries}/"
-                        f"{cls.temporary_chat_navigation_retries})"
-                    )
-                    try:
-                        await session.navigate(target_url)
-                    except TimeoutError as error:
-                        raise RuntimeError(
-                            "Qwen2: browser timed out while retrying temporary-chat navigation."
-                        ) from error
-                    ready_checks = 0
-                    ready_deadline = loop.time() + cls.temporary_ui_render_timeout
-                    continue
-                if (
-                    page_state["documentReady"]
-                    and page_state["composerReady"]
-                    and (
-                        not require_temporary_chat
-                        or page_state["temporaryChat"]
-                    )
-                ):
-                    ready_checks += 1
-                    if ready_checks >= 2:
-                        _log(
-                            "[Qwen2] Temporary chat page and prompt composer are ready: "
-                            f"url={page_state['url']}, "
-                            f"temporary-chat=true={page_state['temporaryChat']}"
-                        )
-                        break
-                else:
-                    ready_checks = 0
                     if (
                         page_state["documentReady"]
-                        and not page_state["composerReady"]
-                        and not reported_composer_wait
+                        and page_state["composerReady"]
+                        and page_state["temporaryChat"]
                     ):
-                        _log(
-                            "[Qwen2] Page loaded, waiting for the prompt composer: "
-                            f"url={page_state['url']}"
+                        ready_checks += 1
+                        if ready_checks >= 2:
+                            _log(
+                                "[Qwen2] Temporary chat page and prompt composer "
+                                f"are ready: url={page_state['url']}"
+                            )
+                            break
+                    else:
+                        ready_checks = 0
+                        if (
+                            page_state["documentReady"]
+                            and not page_state["composerReady"]
+                            and not reported_composer_wait
+                        ):
+                            _log(
+                                "[Qwen2] Page loaded, waiting for the prompt "
+                                f"composer: url={page_state['url']}"
+                            )
+                            reported_composer_wait = True
+                    if loop.time() >= ready_deadline:
+                        raise TimeoutError(
+                            "Qwen2: temporary chat page or prompt composer "
+                            "did not finish loading"
                         )
-                        reported_composer_wait = True
-                if loop.time() >= ready_deadline:
-                    _log(
-                        "[Qwen2] Timed out waiting for the temporary chat page "
-                        f"or prompt composer: url={page_state['url']}, "
-                        f"documentReady={page_state['documentReady']}, "
-                        f"composerReady={page_state['composerReady']}, "
-                        f"temporary-chat=true={page_state['temporaryChat']}"
-                    )
-                    raise TimeoutError(
-                        "Qwen2: temporary chat page did not finish loading"
-                    )
-                await asyncio.sleep(0.4)
+                    await asyncio.sleep(0.4)
 
-            baseline = await session.evaluate_js(cls._assistant_state_expression(prompt))
-            _log(
-                f"[Qwen2] Entering prompt in the detected composer "
-                f"(length={len(prompt)})"
-            )
-            await cls._enter_prompt(session, prompt)
-            _log("[Qwen2] Prompt entered and verified; looking for the send button")
-            send_deadline = loop.time() + cls.browser_wait_timeout
-            reported_send_wait = False
-            while True:
-                await cls._close_auth_layout(session)
-                sent = await session.evaluate_js(
-                    cls._send_button_expression(prompt)
+                baseline = await session.evaluate_js(
+                    cls._assistant_state_expression(prompt)
                 )
-                if isinstance(sent, dict):
-                    _log(
-                        "[Qwen2] Send button found; clicking it through the page "
-                        f"at ({sent['x']:.0f}, {sent['y']:.0f})"
+                _log(
+                    f"[Qwen2] Entering prompt in the detected composer "
+                    f"(length={len(prompt)})"
+                )
+                await cls._enter_prompt(session, prompt)
+                _log("[Qwen2] Prompt entered and verified; looking for the send button")
+                send_deadline = loop.time() + cls.browser_wait_timeout
+                reported_send_wait = False
+                while True:
+                    await cls._close_auth_layout(session)
+                    sent = await session.evaluate_js(
+                        cls._send_button_expression(prompt)
                     )
-                    sent_url = urlparse(sent["url"])
-                    if sent_url.scheme == "https" and sent_url.hostname == "chat.qwen.ai":
-                        conversation.page_url = sent["url"]
-                    _log("[Qwen2] Send button clicked")
-                    break
-                if not reported_send_wait:
-                    _log(
-                        "[Qwen2] Prompt is present; waiting for an enabled, visible "
-                        "send button"
-                    )
-                    reported_send_wait = True
-                if loop.time() >= send_deadline:
-                    _log(
-                        "[Qwen2] Prompt was entered but no usable send button appeared "
-                        f"within {cls.browser_wait_timeout}s"
-                    )
-                    _log(
-                        "[Qwen2] No usable send button appeared; trying Enter "
-                        "before retrying button detection"
-                    )
-                    break
-                await asyncio.sleep(0.2)
+                    if isinstance(sent, dict):
+                        _log(
+                            "[Qwen2] Send button found; clicking it through the page "
+                            f"at ({sent['x']:.0f}, {sent['y']:.0f})"
+                        )
+                        sent_url = urlparse(sent["url"])
+                        if (
+                            sent_url.scheme == "https"
+                            and sent_url.hostname == "chat.qwen.ai"
+                        ):
+                            conversation.page_url = sent["url"]
+                        _log("[Qwen2] Send button clicked")
+                        break
+                    if not reported_send_wait:
+                        _log(
+                            "[Qwen2] Prompt is present; waiting for an enabled, "
+                            "visible send button"
+                        )
+                        reported_send_wait = True
+                    if loop.time() >= send_deadline:
+                        _log(
+                            "[Qwen2] Prompt was entered but no usable send button "
+                            f"appeared within {cls.browser_wait_timeout}s"
+                        )
+                        _log(
+                            "[Qwen2] No usable send button appeared; trying Enter "
+                            "before retrying button detection"
+                        )
+                        break
+                    await asyncio.sleep(0.2)
 
-            await cls._retry_send_if_unacknowledged(
-                session, baseline, prompt, initial_click=isinstance(sent, dict)
-            )
-            yield ProviderInfo(**cls.get_dict(), model=model)
+                await cls._retry_send_if_unacknowledged(
+                    session, baseline, prompt, initial_click=isinstance(sent, dict)
+                )
+                yield ProviderInfo(**cls.get_dict(), model=model)
 
-            reply = ""
-            async for delta in cls._stream_reply(
-                session, conversation, baseline, timeout, proxy, prompt
-            ):
-                reply += delta
-                yield delta
+                async for delta in cls._stream_reply(
+                    session, conversation, baseline, timeout, proxy, prompt
+                ):
+                    reply += delta
+                    yield delta
+            finally:
+                if temporary_chat_active:
+                    if session.is_alive:
+                        await cls._leave_temporary_chat(session)
+                    else:
+                        async with cls._browser_session(proxy) as cleanup_session:
+                            await cls._leave_temporary_chat(cleanup_session)
 
         if not reply:
             raise RuntimeError("Qwen2: no response received")

@@ -13,6 +13,6 @@ services:
     environment:
       - G4F_API_PORT=8080   # API port, kept separate from Classic on 7900
       - OLLAMA_HOST=host.docker.internal
-      - G4F_BROWSER_EXECUTABLE_PATH=/home/seluser/helium-0.23.4.1-x86_64_linux/helium
+      # - G4F_BROWSER_EXECUTABLE_PATH=/home/seluser/chrome
       - G4F_BROWSER_HEADLESS=false
 

@@ -1372,6 +1372,9 @@ class CDPSession:
         proxy: Optional[str] = None,
         browser_args: Optional[List[str]] = None,
         disable_web_security: Optional[bool] = None,
+        target_id: Optional[str] = None,
+        preserve_target: bool = False,
+        reuse_target_url_prefix: Optional[str] = None,
     ):
         if port is None and user_data_dir is None:
             port = BrowserConfig.port
@@ -1393,7 +1396,9 @@ class CDPSession:
         self.process = None
         self.ws = None
         self.session = None
-        self.target_id = None
+        self.target_id = target_id
+        self.preserve_target = preserve_target
+        self.reuse_target_url_prefix = reuse_target_url_prefix
         self.id_counter = 0
         self._receive_task = None
         self._pending_requests: Dict[int, asyncio.Future] = {}
@@ -1493,6 +1498,41 @@ class CDPSession:
             self.port = get_shared_browser(
                 self.host, self.port, self.headless, self.proxy, self.browser_args, self.disable_web_security,
             )
+
+        # Reattach to a previously-created target or matching existing page.
+        if self.target_id or self.reuse_target_url_prefix:
+            targets = None
+            try:
+                with urllib.request.urlopen(
+                    f"http://{self.host}:{self.port}/json/list", timeout=2
+                ) as response:
+                    targets = json.loads(response.read().decode("utf-8"))
+                if not isinstance(targets, list):
+                    targets = None
+            except Exception as error:
+                debug.log(f"CDP: could not list existing page targets: {error}")
+            target = next((
+                item for item in (targets or [])
+                if isinstance(item, dict)
+                and item.get("webSocketDebuggerUrl")
+                and (
+                    item.get("id") == self.target_id
+                    or (
+                        self.reuse_target_url_prefix
+                        and isinstance(item.get("url"), str)
+                        and item["url"].startswith(self.reuse_target_url_prefix)
+                    )
+                )
+            ), None)
+            if target:
+                self.target_id = target.get("id")
+                try:
+                    await self.connect(target["webSocketDebuggerUrl"])
+                except BaseException:
+                    self.target_id = None
+                    raise
+                return
+            self.target_id = None
 
         # Create a new tab target
         ws_url = None
@@ -2709,18 +2749,24 @@ return (
         return filepath
 
     async def close(self):
-        """Close WebSocket session and close this tab only.
+        """Close the WebSocket session and, unless preserved, its tab.
 
         The shared browser process is kept alive as long as other CDP sessions
         (tabs) are active.  When the last session releases its reference the
         browser is terminated automatically.
 
+        Set ``preserve_target`` to detach without closing the browser tab.
         In webview mode a dedicated automation WebView is destroyed through
         the app's bridge — WebView debugging is disabled again when the last
         automation target is closed. Fallback sessions (attached to the chat
         UI) only navigate the WebView back to its initial URL.
         """
-        if self.target_id and self.target_id in _open_sessions and self.is_alive:
+        if (
+            not self.preserve_target
+            and self.target_id
+            and self.target_id in _open_sessions
+            and self.is_alive
+        ):
             info: dict = {"title": "", "url": "", "closed_at": time.time()}
             try:
                 info["url"] = await asyncio.wait_for(self.evaluate_js("location.href"), 3)
@@ -2735,10 +2781,10 @@ return (
             _open_sessions.pop(self.target_id, None)
         self._closing = True
 
-        if self._via_webview:
+        if self._via_webview and not self.preserve_target:
             await self._close_webview_target()
 
-        if self._via_browser_socket and self.target_id:
+        if not self.preserve_target and self._via_browser_socket and self.target_id:
             # Browser-level socket mode: there is no /json/close HTTP
             # endpoint — close the target via CDP on the same socket.
             try:
@@ -2767,7 +2813,7 @@ return (
             await self.session.close()
             self.session = None
 
-        if self.target_id:
+        if self.target_id and not self.preserve_target:
             if self._via_webview:
                 pass  # Automation WebView already destroyed via the app bridge.
             elif self._via_extension:
@@ -2792,6 +2838,8 @@ return (
                     )
                 except Exception:
                     pass
+            self.target_id = None
+        elif self.preserve_target:
             self.target_id = None
 
         # Release our tab; browser stays alive for reuse by other tabs.
