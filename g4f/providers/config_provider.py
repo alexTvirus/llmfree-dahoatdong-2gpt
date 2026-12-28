@@ -68,7 +68,7 @@ except ImportError:
 
 from ..typing import Messages, AsyncResult
 from .base_provider import AsyncGeneratorProvider
-from .response import ProviderInfo
+from .response import ProviderInfo, is_content
 from .. import debug
 from ..config import AppConfig
 from ..tools.auth import AuthManager
@@ -428,6 +428,31 @@ class RouterConfig:
                     providers=provider_list,
                 )
 
+        fallback_providers = []
+        for pentry in data.get("fallback_providers", []):
+            if not isinstance(pentry, dict) or "provider" not in pentry:
+                continue
+            fallback_providers.append(
+                ProviderRouteConfig(
+                    provider=pentry["provider"],
+                    model=pentry.get("model", ""),
+                    condition=pentry.get("condition"),
+                )
+            )
+        if fallback_providers and "auto" not in new_routes:
+            from ..models import default
+
+            default_providers = [
+                ProviderRouteConfig(
+                    provider=getattr(provider, "__name__", str(provider)),
+                )
+                for provider in default.best_provider.providers
+            ]
+            new_routes["auto"] = ModelRouteConfig(
+                name="auto",
+                providers=default_providers + fallback_providers,
+            )
+
         cls.routes = new_routes
 
         aliases = data.get("model_aliases") or {}
@@ -460,6 +485,29 @@ class RouterConfig:
 
 def _resolve_provider(provider_name: str):
     """Resolve a provider name string to a provider class."""
+    if provider_name.lower().startswith("pa:"):
+        from ..mcp.pa_provider import get_pa_registry
+
+        reference = provider_name[3:]
+        registry = get_pa_registry()
+        entries = registry.list_providers()
+        matches = [
+            entry
+            for entry in entries
+            if entry["id"].lower() == reference.lower()
+            or (entry.get("label") or "").casefold() == reference.casefold()
+        ]
+        if len(matches) > 1:
+            raise ValueError(
+                f"PA provider label {reference!r} is ambiguous; use its PA provider ID"
+            )
+        if not matches:
+            raise ValueError(f"PA provider not found: {reference!r}")
+        provider = registry.get_provider_class(matches[0]["id"])
+        if provider is None:
+            raise ValueError(f"PA provider could not be loaded: {reference!r}")
+        return provider
+
     from ..Provider import ProviderLoader
 
     try:
@@ -554,7 +602,14 @@ class ConfigModelProvider(AsyncGeneratorProvider):
                 )
                 continue
 
-            target_model = prc.model or model
+            if prc.model:
+                target_model = prc.model
+            elif model == "auto":
+                from .retry_provider import _resolve_model
+
+                target_model = _resolve_model(provider, "")
+            else:
+                target_model = model
             tried.append(provider_name)
 
             yield ProviderInfo(
@@ -575,20 +630,29 @@ class ConfigModelProvider(AsyncGeneratorProvider):
             if current_api_key:
                 extra_body["api_key"] = current_api_key
 
+            started = False
             try:
                 if hasattr(provider, "create_async_generator"):
                     async for chunk in provider.create_async_generator(
                         target_model, messages, **extra_body
                     ):
                         yield chunk
+                        if is_content(chunk):
+                            started = True
                 elif hasattr(provider, "create_completion"):
                     for chunk in provider.create_completion(
                         target_model, messages, **extra_body
                     ):
                         yield chunk
+                        if is_content(chunk):
+                            started = True
                 else:
                     raise NotImplementedError(
                         f"{provider_name} has no supported create method"
+                    )
+                if not started:
+                    raise RuntimeError(
+                        f"{provider_name} returned no response content"
                     )
                 debug.log(f"config.yaml: {provider_name} succeeded for model {model!r}")
                 return  # Success
@@ -606,6 +670,8 @@ class ConfigModelProvider(AsyncGeneratorProvider):
                 ErrorCounter.increment(provider_name)
                 last_exception = e
                 debug.error(f"config.yaml: {provider_name} failed:", e)
+                if started:
+                    raise
 
         if last_exception is not None:
             raise last_exception

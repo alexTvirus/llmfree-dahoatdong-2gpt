@@ -409,6 +409,18 @@ class DefaultProvider(AsyncGeneratorProvider, AnyModelProviderMixin):
         providers = []
         is_auto = not model or model == cls.default_model or model == "default"
         if is_auto:
+            auto_route = RouterConfig.get("auto")
+            if auto_route is not None:
+                async for chunk in ConfigModelProvider(auto_route).create_async_generator(
+                    "auto",
+                    messages,
+                    stream=stream,
+                    media=media,
+                    api_key=api_key,
+                    **kwargs,
+                ):
+                    yield chunk
+                return
             model = ""
             has_image = False
             has_audio = False

@@ -1,5 +1,6 @@
 requests
 aiohttp
+PyYAML
 brotli>=1.2.1
 pycryptodome
 nest-asyncio2

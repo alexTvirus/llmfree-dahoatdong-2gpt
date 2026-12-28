@@ -1391,7 +1391,11 @@ class Api:
                 config.provider = config.provider[:-3] or None
             config.model, config.provider = resolve_model(config.model, config.provider)
             if config.provider is None:
-                config.provider = AppConfig.provider
+                from g4f.providers.config_provider import RouterConfig
+
+                RouterConfig.load(os.path.join(get_cookies_dir(), "config.yaml"))
+                if RouterConfig.get(config.model) is None:
+                    config.provider = AppConfig.provider
             try:
                 provider = AbstractClientFactory.create_provider(None, config.provider)
             except ProviderNotFoundError:
