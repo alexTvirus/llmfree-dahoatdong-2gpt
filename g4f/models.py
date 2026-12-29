@@ -130,7 +130,7 @@ default = Model(
             # "TeachAnything",
             # "OpenaiChat",
             # "ChatGPT",
-            # "KiloCode",
+            "KiloCode",
             # "OpenRouterFree",
             # "GeminiPro",
         ]

@@ -20,8 +20,48 @@ docker compose exec -T gpt4free sh -lc '
   /home/seluser/chrome-linux/chrome --version
 '
 
+-----------
+
+sudo chown -R 1200:1201 ./har_and_cookies
+sudo chmod 700 ./har_and_cookies
+sudo chmod 600 ./har_and_cookies/private_key.pem
+docker compose restart gpt4free
+
+docker compose logs -f
+
+docker compose up -d
+
+docker compose up -d --build gpt4free
+
+docker compose ps -a
+
+docker compose restart
+
+-----------
+
+sau khi tạo docker xong thì chạy lệnh này để cài yam : docker compose exec gpt4free python -m pip install PyYAML
+
+-------
+
+sau khi tạo folder har_and_cookies , thì tạo file config.yaml bên trong, và chứa nội dung sau :
+dưới là các provider PA
+
+fallback_providers:
+  - provider: "pa:LongCat"
+  - provider: "pa:FreeChat"
+  - provider: "pa:FreeGPT"
+  - provider: "pa:JailGPT"
+  - provider: "pa:UnlimitedAI"
+  - provider: "pa:ZeroLimitAI"
+  - provider: "pa:Swarm"
+  - provider: "pa:OxAlpha"
 
 
+---------
+g4f/models.py , là nơi chứa cấu hình các model default nếu fail thì sẽ thử lần lượt từng model trong đó,
+nếu fail hết thì sẽ thử model trong provider PA trên
+
+---------
 
 <p align="center">
   <!--img src="https://g4f.dev/docs/images/477107515-7f60c240-00fa-4c37-bf7f-ae5cc20906a1.png" alt="GPT4Free logo" height="200" /-->
